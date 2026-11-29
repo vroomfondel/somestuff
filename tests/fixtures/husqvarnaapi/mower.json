@@ -1,0 +1,316 @@
+{
+  "data": {
+    "type": "mower",
+    "id": "00000000-0000-4000-8000-000000000001",
+    "attributes": {
+      "system": {
+        "name": "Mower",
+        "model": "Husqvarna Automower® 415X",
+        "serialNumber": 123456789
+      },
+      "battery": {
+        "batteryPercent": 1,
+        "remainingChargingTime": 0
+      },
+      "capabilities": {
+        "headlights": true,
+        "workAreas": true,
+        "position": true,
+        "canConfirmError": true,
+        "stayOutZones": true
+      },
+      "mower": {
+        "mode": "HOME",
+        "activity": "NOT_APPLICABLE",
+        "inactiveReason": "NONE",
+        "state": "STOPPED",
+        "errorCode": 0,
+        "errorCodeTimestamp": 0,
+        "isErrorConfirmable": false
+      },
+      "calendar": {
+        "tasks": [
+          {
+            "start": 360,
+            "duration": 600,
+            "monday": true,
+            "tuesday": true,
+            "wednesday": true,
+            "thursday": false,
+            "friday": false,
+            "saturday": false,
+            "sunday": true,
+            "workAreaId": 0
+          },
+          {
+            "start": 360,
+            "duration": 780,
+            "monday": false,
+            "tuesday": false,
+            "wednesday": false,
+            "thursday": true,
+            "friday": true,
+            "saturday": false,
+            "sunday": false,
+            "workAreaId": 0
+          },
+          {
+            "start": 360,
+            "duration": 840,
+            "monday": false,
+            "tuesday": false,
+            "wednesday": false,
+            "thursday": false,
+            "friday": false,
+            "saturday": true,
+            "sunday": false,
+            "workAreaId": 0
+          }
+        ]
+      },
+      "planner": {
+        "nextStartTimestamp": 1793944800000,
+        "override": {
+          "action": "NOT_ACTIVE"
+        },
+        "restrictedReason": "NOT_APPLICABLE"
+      },
+      "metadata": {
+        "connected": false,
+        "statusTimestamp": 1793917714153
+      },
+      "workAreas": [
+        {
+          "workAreaId": 0,
+          "name": "",
+          "type": "RANDOM",
+          "cuttingHeight": 50,
+          "enabled": true,
+          "schedulable": true,
+          "lastTimeAbandoned": 0,
+          "useGlobalCuttingHeight": true
+        }
+      ],
+      "positions": [
+        {
+          "latitude": 57.7086,
+          "longitude": 14.1679
+        },
+        {
+          "latitude": 57.7087,
+          "longitude": 14.168
+        },
+        {
+          "latitude": 57.7088,
+          "longitude": 14.168099999999999
+        },
+        {
+          "latitude": 57.7089,
+          "longitude": 14.168199999999999
+        },
+        {
+          "latitude": 57.708999999999996,
+          "longitude": 14.1683
+        },
+        {
+          "latitude": 57.7091,
+          "longitude": 14.1684
+        },
+        {
+          "latitude": 57.709199999999996,
+          "longitude": 14.1685
+        },
+        {
+          "latitude": 57.7093,
+          "longitude": 14.1686
+        },
+        {
+          "latitude": 57.709399999999995,
+          "longitude": 14.1687
+        },
+        {
+          "latitude": 57.7095,
+          "longitude": 14.1688
+        },
+        {
+          "latitude": 57.709599999999995,
+          "longitude": 14.168899999999999
+        },
+        {
+          "latitude": 57.7097,
+          "longitude": 14.168999999999999
+        },
+        {
+          "latitude": 57.709799999999994,
+          "longitude": 14.1691
+        },
+        {
+          "latitude": 57.7099,
+          "longitude": 14.1692
+        },
+        {
+          "latitude": 57.709999999999994,
+          "longitude": 14.1693
+        },
+        {
+          "latitude": 57.7101,
+          "longitude": 14.1694
+        },
+        {
+          "latitude": 57.7102,
+          "longitude": 14.1695
+        },
+        {
+          "latitude": 57.7103,
+          "longitude": 14.169599999999999
+        },
+        {
+          "latitude": 57.7104,
+          "longitude": 14.169699999999999
+        },
+        {
+          "latitude": 57.710499999999996,
+          "longitude": 14.169799999999999
+        },
+        {
+          "latitude": 57.7106,
+          "longitude": 14.1699
+        },
+        {
+          "latitude": 57.710699999999996,
+          "longitude": 14.17
+        },
+        {
+          "latitude": 57.7108,
+          "longitude": 14.1701
+        },
+        {
+          "latitude": 57.710899999999995,
+          "longitude": 14.1702
+        },
+        {
+          "latitude": 57.711,
+          "longitude": 14.1703
+        },
+        {
+          "latitude": 57.711099999999995,
+          "longitude": 14.170399999999999
+        },
+        {
+          "latitude": 57.7112,
+          "longitude": 14.170499999999999
+        },
+        {
+          "latitude": 57.711299999999994,
+          "longitude": 14.1706
+        },
+        {
+          "latitude": 57.7114,
+          "longitude": 14.1707
+        },
+        {
+          "latitude": 57.711499999999994,
+          "longitude": 14.1708
+        },
+        {
+          "latitude": 57.7116,
+          "longitude": 14.1709
+        },
+        {
+          "latitude": 57.7117,
+          "longitude": 14.171
+        },
+        {
+          "latitude": 57.7118,
+          "longitude": 14.1711
+        },
+        {
+          "latitude": 57.7119,
+          "longitude": 14.171199999999999
+        },
+        {
+          "latitude": 57.711999999999996,
+          "longitude": 14.171299999999999
+        },
+        {
+          "latitude": 57.7121,
+          "longitude": 14.1714
+        },
+        {
+          "latitude": 57.712199999999996,
+          "longitude": 14.1715
+        },
+        {
+          "latitude": 57.7123,
+          "longitude": 14.1716
+        },
+        {
+          "latitude": 57.712399999999995,
+          "longitude": 14.1717
+        },
+        {
+          "latitude": 57.7125,
+          "longitude": 14.1718
+        },
+        {
+          "latitude": 57.712599999999995,
+          "longitude": 14.171899999999999
+        },
+        {
+          "latitude": 57.7127,
+          "longitude": 14.171999999999999
+        },
+        {
+          "latitude": 57.712799999999994,
+          "longitude": 14.1721
+        },
+        {
+          "latitude": 57.7129,
+          "longitude": 14.1722
+        },
+        {
+          "latitude": 57.712999999999994,
+          "longitude": 14.1723
+        },
+        {
+          "latitude": 57.7131,
+          "longitude": 14.1724
+        },
+        {
+          "latitude": 57.7132,
+          "longitude": 14.1725
+        },
+        {
+          "latitude": 57.7133,
+          "longitude": 14.1726
+        },
+        {
+          "latitude": 57.7134,
+          "longitude": 14.172699999999999
+        },
+        {
+          "latitude": 57.713499999999996,
+          "longitude": 14.172799999999999
+        }
+      ],
+      "settings": {
+        "cuttingHeight": 8,
+        "headlight": {
+          "mode": "EVENING_AND_NIGHT"
+        }
+      },
+      "statistics": {
+        "cuttingBladeUsageTime": 8920963,
+        "downTime": 6641936,
+        "numberOfChargingCycles": 2091,
+        "numberOfCollisions": 31546,
+        "totalChargingTime": 8554643,
+        "totalCuttingTime": 8920963,
+        "totalDriveDistance": 3086580,
+        "totalRunningTime": 9956710,
+        "totalSearchingTime": 695186,
+        "upTime": 71280797
+      }
+    }
+  }
+}

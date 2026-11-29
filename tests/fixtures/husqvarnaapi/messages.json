@@ -1,0 +1,45 @@
+{
+  "data": {
+    "type": "messages",
+    "id": "messages",
+    "attributes": {
+      "messages": [
+        {
+          "time": 1793790820,
+          "code": 10,
+          "severity": "FATAL",
+          "latitude": 57.7086,
+          "longitude": 14.1679
+        },
+        {
+          "time": 1793453791,
+          "code": 17,
+          "severity": "ERROR",
+          "latitude": 57.7087,
+          "longitude": 14.168
+        },
+        {
+          "time": 1791904301,
+          "code": 17,
+          "severity": "ERROR",
+          "latitude": 57.7088,
+          "longitude": 14.168099999999999
+        },
+        {
+          "time": 1791368196,
+          "code": 10,
+          "severity": "FATAL",
+          "latitude": 57.7089,
+          "longitude": 14.168199999999999
+        },
+        {
+          "time": 1791352866,
+          "code": 80,
+          "severity": "WARNING",
+          "latitude": 57.708999999999996,
+          "longitude": 14.1683
+        }
+      ]
+    }
+  }
+}

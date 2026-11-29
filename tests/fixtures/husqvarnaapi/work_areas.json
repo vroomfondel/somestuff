@@ -1,0 +1,58 @@
+{
+  "data": [
+    {
+      "type": "workArea",
+      "id": "0",
+      "attributes": {
+        "workAreaId": 0,
+        "name": "",
+        "type": "RANDOM",
+        "cuttingHeight": 50,
+        "enabled": true,
+        "schedulable": true,
+        "lastTimeAbandoned": 0,
+        "useGlobalCuttingHeight": true,
+        "calendar": {
+          "tasks": [
+            {
+              "start": 360,
+              "duration": 600,
+              "monday": true,
+              "tuesday": true,
+              "wednesday": true,
+              "thursday": false,
+              "friday": false,
+              "saturday": false,
+              "sunday": true,
+              "workAreaId": 0
+            },
+            {
+              "start": 360,
+              "duration": 780,
+              "monday": false,
+              "tuesday": false,
+              "wednesday": false,
+              "thursday": true,
+              "friday": true,
+              "saturday": false,
+              "sunday": false,
+              "workAreaId": 0
+            },
+            {
+              "start": 360,
+              "duration": 840,
+              "monday": false,
+              "tuesday": false,
+              "wednesday": false,
+              "thursday": false,
+              "friday": false,
+              "saturday": true,
+              "sunday": false,
+              "workAreaId": 0
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
