@@ -12,8 +12,9 @@ Hand-written against the official OpenAPI/AsyncAPI specs (fetched 2026-11-26):
 Reference: https://developer.husqvarnagroup.cloud/apis/automower-connect-api
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
+from somestuff.husqvarnaapi._base import ApiModel
 from somestuff.husqvarnaapi.auth import (
     AuthClient,
     ClientCredentialsTokenSource,
@@ -119,6 +120,7 @@ __all__ = [
     "Activity",
     "ApiError",
     "ApiErrorDetail",
+    "ApiModel",
     "AuthClient",
     "AuthenticationError",
     "AutomowerClient",
