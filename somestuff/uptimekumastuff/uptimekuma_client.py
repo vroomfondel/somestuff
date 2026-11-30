@@ -125,17 +125,19 @@ class KumaClient:
     """
 
     # Events the server pushes on its own that we capture.
-    PUSHED_EVENTS = ("monitorList", "notificationList")
+    PUSHED_EVENTS = ("monitorList", "notificationList", "info")
 
-    def __init__(self, url: str, timeout: int = 30) -> None:
+    def __init__(self, url: str, timeout: int = 30, ready_timeout: int = 120) -> None:
         """Creates the client without connecting yet.
 
         Args:
             url: Base URL, e.g. ``http://127.0.0.1:3001``.
             timeout: Timeout for calls and expected pushes.
+            ready_timeout: How long :meth:`connect` waits for the server's ``info`` push.
         """
         self.url = url.rstrip("/")
         self.timeout = timeout
+        self.ready_timeout = ready_timeout
         self.sio = socketio.Client()
         self._data: dict[str, Payload] = {}
         self._arrived: dict[str, threading.Event] = {n: threading.Event() for n in self.PUSHED_EVENTS}
@@ -175,14 +177,20 @@ class KumaClient:
     def connect(self) -> None:
         """Establishes the Socket.IO connection (websocket, no polling detour).
 
+        Returns only after the server's ``info`` push: Kuma registers its event handlers
+        after ``await sendInfo()``, and events sent before that are dropped without a reply.
+
         Raises:
             KumaError: If no connection comes about - wrong URL, instance down, or a proxy
-                that doesn't pass the websocket upgrade through.
+                that doesn't pass the websocket upgrade through - or no ``info`` push
+                arrives within ``ready_timeout``.
         """
         try:
             self.sio.connect(self.url, transports=["websocket"], wait_timeout=self.timeout)
         except socketio.exceptions.ConnectionError as exc:
             raise KumaError(f"no connection to {self.url}: {exc}") from None
+        if not self._arrived["info"].wait(self.ready_timeout):
+            raise KumaError(f"connected, but no info push within {self.ready_timeout}s - server not ready")
 
     def close(self) -> None:
         """Disconnects without throwing on an already-dead connection."""
