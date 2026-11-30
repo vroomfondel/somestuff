@@ -27,6 +27,7 @@ Known server quirks (all verified against the 2.4.0 server code):
     * ``add`` with ``active: false`` prevents ``startMonitor()`` server-side.
 """
 
+import copy
 import json
 import threading
 from collections.abc import Callable
@@ -138,6 +139,7 @@ class KumaClient:
         self.sio = socketio.Client()
         self._data: dict[str, Payload] = {}
         self._arrived: dict[str, threading.Event] = {n: threading.Event() for n in self.PUSHED_EVENTS}
+        self._monitors_cache: dict[int, MonitorDict] | None = None
         for name in self.PUSHED_EVENTS:
             self.sio.on(name, self._make_handler(name))
 
@@ -279,9 +281,14 @@ class KumaClient:
         (``{"1": true}``); we unify this to a sorted ID list so that reads and desired state
         have the same shape. :meth:`_wire` turns it back on write.
 
+        The result is cached until this client writes a monitor; writes from elsewhere during
+        the same session are not seen.
+
         Returns:
             All monitors, by ID.
         """
+        if self._monitors_cache is not None:
+            return copy.deepcopy(self._monitors_cache)
         self._arrived["monitorList"].clear()
         self.call("getMonitorList")
         pushed = self._await_push("monitorList")
@@ -292,7 +299,8 @@ class KumaClient:
                 list[int], self._normalize("notificationIDList", monitor.get("notificationIDList") or [])
             )
             monitors[int(key)] = monitor
-        return monitors
+        self._monitors_cache = monitors
+        return copy.deepcopy(monitors)
 
     def monitor_by_name(self, name: str) -> MonitorDict | None:
         """Looks up a monitor by its name.
@@ -404,6 +412,7 @@ class KumaClient:
         Returns:
             The new monitor ID.
         """
+        self._monitors_cache = None
         return int(cast(int, self.call("add", monitor)["monitorID"]))
 
     def edit_monitor(self, monitor: Payload) -> None:
@@ -413,6 +422,7 @@ class KumaClient:
             monitor: Payload including ``id``. ``active`` and ``weight`` are ignored by the
                 server (see module docstring).
         """
+        self._monitors_cache = None
         self.call("editMonitor", monitor)
 
     def delete_monitor(self, monitor_id: int) -> None:
@@ -421,6 +431,7 @@ class KumaClient:
         Args:
             monitor_id: ID of the monitor.
         """
+        self._monitors_cache = None
         self.call("deleteMonitor", monitor_id)
 
     def pause_monitor(self, monitor_id: int) -> None:
@@ -429,6 +440,7 @@ class KumaClient:
         Args:
             monitor_id: ID of the monitor.
         """
+        self._monitors_cache = None
         self.call("pauseMonitor", monitor_id)
 
     def resume_monitor(self, monitor_id: int) -> None:
@@ -437,6 +449,7 @@ class KumaClient:
         Args:
             monitor_id: ID of the monitor.
         """
+        self._monitors_cache = None
         self.call("resumeMonitor", monitor_id)
 
     # ----------------------------------------------------------------- upsert
@@ -596,8 +609,8 @@ class KumaClient:
     def upsert_monitor(self, desired: Payload, check_mode: bool = False) -> UpsertResult:
         """Creates a monitor or reconciles it - idempotent.
 
-        The key is ``name``. The actual state is read fresh from the server before *and* after
-        writing, not from a cache.
+        The key is ``name``. The actual state comes from :meth:`monitors`, whose cache every
+        monitor write of this client drops, so the next read is fresh from the server.
 
         ``parent`` may be a group name and ``notifications`` a list of notification names -
         both are resolved against the instance, so the desired state gets by without
