@@ -6,7 +6,8 @@ compute the complete mode × fan × temperature matrix instead of learning all
 280 combinations one by one in front of the device.
 
 * :mod:`somestuff.broadlinkstuff.broadlinkhelper` — device fleet, Coolix codec, Typer CLI
-* :mod:`somestuff.broadlinkstuff.ac_api` — FastAPI in front of per-room ``*_ac_*.sh`` scripts (extra ``api``)
+* :mod:`somestuff.broadlinkstuff.blremote_api` — FastAPI for every appliance behind the RM4s, per-device locks (extra ``api``)
+* :mod:`somestuff.broadlinkstuff.ac_api` — predecessor of ``blremote_api``, in front of per-room ``*_ac_*.sh`` scripts (extra ``api``)
 
 Central logging setup lives here (loguru), mirroring ucmstuff's setup. This
 package (and third-party libraries such as ``broadlink``) logs via the stdlib
@@ -28,7 +29,7 @@ from tabulate import tabulate
 if TYPE_CHECKING:
     from loguru import Record
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = ["__version__", "configure_logging", "print_banner"]
 
