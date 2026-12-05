@@ -14,6 +14,7 @@ Usage::
     python3 -m somestuff.broadlinkstuff.broadlinkhelper sensors Lounge --json      # one device, machine-readable
     python3 -m somestuff.broadlinkstuff.broadlinkhelper discover                   # broadcast + config block
     python3 -m somestuff.broadlinkstuff.broadlinkhelper learn-ir Lounge            # press a button, hex comes out
+    python3 -m somestuff.broadlinkstuff.broadlinkhelper learn-ir Lounge --save hdmi_power   # ... and store it
     python3 -m somestuff.broadlinkstuff.broadlinkhelper send Lounge off            # code from CODES
     python3 -m somestuff.broadlinkstuff.broadlinkhelper send Lounge 2600ca00...    # raw hex
     python3 -m somestuff.broadlinkstuff.broadlinkhelper climate Lounge --temp 23   # Coolix computed
@@ -33,6 +34,7 @@ Source: https://github.com/vroomfondel/somestuff/blob/main/somestuff/broadlinkst
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Callable
 from enum import StrEnum
@@ -46,6 +48,8 @@ from broadlink import exceptions as e
 from broadlink.remote import data_to_pulses, pulses_to_data
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedMap
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
 from somestuff.broadlinkstuff import configure_logging, print_banner
 
@@ -73,6 +77,8 @@ PROBE_TIMEOUT = 2
 
 # How long to wait for a button press while learning.
 LEARN_TIMEOUT = 30.0
+
+CODE_NAME_RE = re.compile(r"[a-z0-9_-]+")
 
 
 # Capabilities instead of models.
@@ -233,10 +239,80 @@ class BroadlinkDevice(BaseModel):
         return int(v, 0) if isinstance(v, str) else v
 
 
+def normalize_hex(value: Any, name: str) -> str:
+    """Check and normalise one hex code from the configuration.
+
+    Args:
+        value: The raw YAML value.
+        name: The code's name, for the error message.
+
+    Returns:
+        Lower-case hex without whitespace.
+
+    Raises:
+        ValueError: Not a string, empty, or not valid hex.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f"code {name!r}: expected a quoted hex string, got {type(value).__name__}")
+    code = "".join(value.split()).lower()
+    if not code:
+        raise ValueError(f"code {name!r} is empty")
+    try:
+        bytes.fromhex(code)
+    except ValueError:
+        raise ValueError(f"code {name!r} is not valid hex") from None
+    return code
+
+
 class BroadlinkConfig(BaseModel):
-    """The ``broadlink:`` section of the configuration."""
+    """The ``broadlink:`` section of the configuration.
+
+    Attributes:
+        devices: Name -> device.
+        codes: Own codes (name -> hex), added to the built-in ``CODES``; a name
+            may not shadow a built-in one.
+    """
 
     devices: dict[str, BroadlinkDevice] = Field(default_factory=dict)
+    codes: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("devices", mode="before")
+    @classmethod
+    def _none_is_empty(cls, v: Any) -> Any:
+        """Treat an empty YAML key (``devices:`` with nothing below) as an empty mapping.
+
+        Args:
+            v: The raw value.
+
+        Returns:
+            ``{}`` for None, the value otherwise.
+        """
+        return {} if v is None else v
+
+    @field_validator("codes", mode="before")
+    @classmethod
+    def _check_codes(cls, v: Any) -> Any:
+        """Validate code names and hex values.
+
+        Args:
+            v: The raw ``codes`` mapping.
+
+        Returns:
+            The mapping with normalised hex values; ``{}`` for None.
+
+        Raises:
+            ValueError: Not a mapping, a name outside ``[a-z0-9_-]+``, or bad hex.
+        """
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("codes must be a mapping of name -> hex")
+        checked: dict[str, str] = {}
+        for name, value in v.items():
+            if not isinstance(name, str) or not CODE_NAME_RE.fullmatch(name):
+                raise ValueError(f"code name {name!r} must match [a-z0-9_-]+")
+            checked[name] = normalize_hex(value, name)
+        return checked
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -279,24 +355,27 @@ def _update_deep(base: Any, u: Any) -> Any:
     return base
 
 
-def load_devices() -> dict[str, DeviceConfig]:
-    """Read the device configuration from the YAML files.
+def load_config(local_files: tuple[Path, ...] | None = None) -> BroadlinkConfig:
+    """Read the ``broadlink:`` section from the YAML files.
 
     ``broadlink.yaml`` provides the base, the first existing file from
-    :data:`CONFIG_LOCAL_FILES` is merged over it with :func:`_update_deep` —
-    the same base/local layering ``config.yaml``/``config.local.yaml`` uses.
+    ``local_files`` is merged over it with :func:`_update_deep` — the same
+    base/local layering ``config.yaml``/``config.local.yaml`` uses. The files
+    read end up in :data:`CONFIG_SOURCES`.
+
+    Args:
+        local_files: Candidates for the local file; None takes
+            :data:`CONFIG_LOCAL_FILES`.
 
     Returns:
-        Name -> device, with host and port flattened into the tuple the
-        broadlink library wants. Empty when nothing is configured, which makes
-        the fleet fall back to a broadcast search.
+        The validated section.
 
     Raises:
         ValueError: A file is unparsable, or an entry does not validate.
     """
     sources = [CONFIG_FILE]
     merged = _read_yaml(CONFIG_FILE)
-    for path in CONFIG_LOCAL_FILES:
+    for path in CONFIG_LOCAL_FILES if local_files is None else local_files:
         if path.is_file():
             merged = _update_deep(merged, _read_yaml(path))
             sources.append(path)
@@ -306,19 +385,35 @@ def load_devices() -> dict[str, DeviceConfig]:
     CONFIG_SOURCES[:] = sources
 
     try:
-        config = BroadlinkConfig.model_validate(merged.get("broadlink") or {})
+        return BroadlinkConfig.model_validate(merged.get("broadlink") or {})
     except ValidationError as exc:
-        raise ValueError(f"broadlink.devices in {sources[-1]} is unusable: {exc}") from exc
+        raise ValueError(f"broadlink section in {sources[-1]} is unusable: {exc}") from exc
 
+
+def load_devices(config: BroadlinkConfig | None = None) -> dict[str, DeviceConfig]:
+    """Turn the configured devices into what the broadlink library wants.
+
+    Args:
+        config: The validated section; None reads it via :func:`load_config`.
+
+    Returns:
+        Name -> device, with host and port flattened into one tuple. Empty when
+        nothing is configured, which makes the fleet fall back to a broadcast
+        search.
+    """
+    config = load_config() if config is None else config
     return {
         name: DeviceConfig(devtype=device.devtype, host=(device.host, device.port), mac=device.mac)
         for name, device in config.devices.items()
     }
 
 
-# Known devices, read once at import time. Empty -> ``discover`` searches and
-# prints a ready-made block to paste into ``broadlink.local.yaml``.
-DEVICES: dict[str, DeviceConfig] = load_devices()
+# Configuration, read once at import time.
+CONFIG: BroadlinkConfig = load_config()
+
+# Known devices. Empty -> ``discover`` searches and prints a ready-made block to
+# paste into ``broadlink.local.yaml``.
+DEVICES: dict[str, DeviceConfig] = load_devices(CONFIG)
 
 
 # ---------------------------------------------------------------------------
@@ -769,6 +864,104 @@ CODES |= {
     f"cool_auto_{temp}": coolix_code(CoolixMode.COOL, temp).hex()
     for temp in range(COOLIX_MIN_TEMP, COOLIX_MAX_TEMP + 1)
 }
+
+BUILTIN_CODES: dict[str, str] = dict(CODES)
+
+
+def merge_codes(builtin: dict[str, str], custom: dict[str, str], source: Path | str = "config") -> dict[str, str]:
+    """Combine the built-in codes with those from ``broadlink.codes``.
+
+    Args:
+        builtin: The package's own codes.
+        custom: Validated codes from the configuration.
+        source: Where ``custom`` came from, for the error message.
+
+    Returns:
+        A new mapping holding both.
+
+    Raises:
+        ValueError: A custom name shadows a built-in one.
+    """
+    clash = sorted(set(builtin) & set(custom))
+    if clash:
+        raise ValueError(f"broadlink.codes in {source}: {', '.join(clash)} already built in; pick another name")
+    return builtin | custom
+
+
+CODES = merge_codes(BUILTIN_CODES, CONFIG.codes, CONFIG_SOURCES[-1])
+
+
+def save_target() -> Path:
+    """Pick the file ``--save`` writes to.
+
+    Returns:
+        The local file that was loaded, else ``broadlink.local.yaml`` in the CWD.
+    """
+    return CONFIG_SOURCES[1] if len(CONFIG_SOURCES) > 1 else Path.cwd() / "broadlink.local.yaml"
+
+
+def _round_trip_yaml() -> YAML:
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    yaml.width = 1 << 16
+    yaml.indent(mapping=2, sequence=4, offset=2)
+    return yaml
+
+
+def check_savable(path: Path, name: str, *, force: bool = False) -> None:
+    """Make sure ``name`` can be written to ``path`` before anything is learned.
+
+    Args:
+        path: Target file, need not exist.
+        name: Code name.
+        force: Allow replacing a name already in the file.
+
+    Raises:
+        ValueError: Bad name, a built-in name, an unusable file, or the name
+            exists and ``force`` is off.
+    """
+    if not CODE_NAME_RE.fullmatch(name):
+        raise ValueError(f"code name {name!r} must match [a-z0-9_-]+")
+    if name in BUILTIN_CODES:
+        raise ValueError(f"{name!r} is a built-in code and cannot be replaced; pick another name")
+    data = _read_yaml(path)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} does not hold a mapping")
+    section = data.get("broadlink") or {}
+    codes = section.get("codes") or {} if isinstance(section, dict) else None
+    if not isinstance(codes, dict):
+        raise ValueError(f"broadlink.codes in {path} is not a mapping")
+    if name in codes and not force:
+        raise ValueError(f"{name!r} already exists in {path}; use --force to overwrite")
+
+
+def save_code(path: Path, name: str, code: str, *, force: bool = False) -> None:
+    """Write one code to ``broadlink.codes`` of a YAML file, keeping comments and order.
+
+    Args:
+        path: Target file; created when missing.
+        name: Code name, ``[a-z0-9_-]+`` and not built in.
+        code: Hex string.
+        force: Overwrite an existing entry of that name.
+
+    Raises:
+        ValueError: See :func:`check_savable`, or ``code`` is not valid hex.
+    """
+    check_savable(path, name, force=force)
+    hex_code = normalize_hex(code, name)
+    yaml = _round_trip_yaml()
+    doc = yaml.load(path) if path.is_file() else None
+    if doc is None:
+        doc = CommentedMap()
+    if doc.get("broadlink") is None:
+        doc["broadlink"] = CommentedMap()
+    if doc["broadlink"].get("codes") is None:
+        doc["broadlink"]["codes"] = CommentedMap()
+    doc["broadlink"]["codes"][name] = DoubleQuotedScalarString(hex_code)
+    tmp = path.with_name(f".{path.name}.tmp")
+    with tmp.open("w") as fh:
+        yaml.dump(doc, fh)
+    tmp.replace(path)
 
 
 def coolix_selftest() -> list[str]:
@@ -1609,9 +1802,11 @@ def learn_ir_cmd(
     ctx: typer.Context,
     device: str = typer.Argument(..., help="Device name from broadlink.devices."),
     timeout: float = typer.Option(LEARN_TIMEOUT, "--timeout", help="How long to wait for the button press."),
+    save: str | None = typer.Option(None, "--save", help="Also store the code as broadlink.codes.NAME."),
+    force: bool = typer.Option(False, "--force", help="With --save: overwrite an existing NAME."),
 ) -> None:
     """Learn an IR code; the hex goes to stdout."""
-    _learn(ctx, device, timeout, rf=False)
+    _learn(ctx, device, timeout, rf=False, save=save, force=force)
 
 
 @app.command("learn-rf")
@@ -1619,12 +1814,16 @@ def learn_rf_cmd(
     ctx: typer.Context,
     device: str = typer.Argument(..., help="Device name from broadlink.devices (needs an RF part)."),
     timeout: float = typer.Option(LEARN_TIMEOUT, "--timeout", help="How long to wait per phase."),
+    save: str | None = typer.Option(None, "--save", help="Also store the code as broadlink.codes.NAME."),
+    force: bool = typer.Option(False, "--force", help="With --save: overwrite an existing NAME."),
 ) -> None:
     """Learn an RF code; the hex goes to stdout."""
-    _learn(ctx, device, timeout, rf=True)
+    _learn(ctx, device, timeout, rf=True, save=save, force=force)
 
 
-def _learn(ctx: typer.Context, device: str, timeout: float, *, rf: bool) -> None:
+def _learn(
+    ctx: typer.Context, device: str, timeout: float, *, rf: bool, save: str | None = None, force: bool = False
+) -> None:
     """Shared body of learn-ir and learn-rf.
 
     Args:
@@ -1632,7 +1831,16 @@ def _learn(ctx: typer.Context, device: str, timeout: float, *, rf: bool) -> None
         device: Device name.
         timeout: How long to wait.
         rf: Learn RF instead of IR.
+        save: Code name to store the result under in the local YAML file.
+        force: Overwrite an existing ``save`` entry.
     """
+    target = save_target()
+    if save is not None:
+        try:
+            check_savable(target, save, force=force)
+        except ValueError as exc:
+            logger.error(str(exc))
+            raise typer.Exit(code=2) from exc
     fleet = _fleet(ctx)
     learn = fleet.learn_rf if rf else fleet.learn_ir
     try:
@@ -1645,8 +1853,16 @@ def _learn(ctx: typer.Context, device: str, timeout: float, *, rf: bool) -> None
         raise typer.Exit(code=1) from exc
 
     logger.info(f"learned: {describe_code(code)}")
-    logger.info(f'line for CODES:  "NAME": "{code.hex()}",')
     typer.echo(code.hex())
+    if save is None:
+        logger.info(f'line for broadlink.codes:  NAME: "{code.hex()}"')
+        return
+    try:
+        save_code(target, save, code.hex(), force=force)
+    except ValueError as exc:
+        logger.error(str(exc))
+        raise typer.Exit(code=1) from exc
+    logger.info(f"saved as broadlink.codes.{save} in {target}")
 
 
 @app.command()
@@ -1655,7 +1871,7 @@ def codes(
     grep: str | None = typer.Argument(None, help="Only names containing this text."),
     hex_only: bool = typer.Option(False, "--hex", help="Print the hex only, without interpretation."),
 ) -> None:
-    """List the code library, each with its Coolix interpretation."""
+    """List the code library (built-in plus broadlink.codes), each with its Coolix interpretation."""
     for name in sorted(CODES):
         if grep and grep not in name:
             continue
@@ -1668,7 +1884,7 @@ def codes(
 @app.command()
 def decode(
     ctx: typer.Context,
-    code: str = typer.Argument(..., help="Name from CODES or raw hex."),
+    code: str = typer.Argument(..., help="Name from CODES / broadlink.codes or raw hex."),
 ) -> None:
     """Analyse a packet — no device, pure maths."""
     try:
