@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "somestuff-broadlinkstuff"
 dynamic = ["version"]
-description = "Broadlink RM4 IR/RF blaster tooling: device fleet without broadcast, IR/RF learning and sending, Coolix (Midea) climate codec, Typer CLI, HTTP API in front of per-room scripts"
+description = "Broadlink RM4 IR/RF blaster tooling: device fleet without broadcast, IR/RF learning and sending, Coolix (Midea) climate codec, Typer CLI, blremote HTTP API for every appliance behind the RM4s"
 readme = "README.md"
 requires-python = ">=3.13"
 authors = [{ name = "Henning Thieß", email = "ht@xomox.cc" }]
@@ -41,6 +41,7 @@ api = [
 [project.scripts]
 broadlinkhelper = "somestuff.broadlinkstuff.broadlinkhelper:app"
 broadlink-ac-api = "somestuff.broadlinkstuff.ac_api:app"
+broadlink-remote-api = "somestuff.broadlinkstuff.blremote_api:app"
 
 [project.urls]
 Homepage = "https://github.com/vroomfondel/somestuff"
