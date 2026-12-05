@@ -636,7 +636,9 @@ def coolix_from_data(data: bytes) -> int | None:
     if not data or data[0] != 0x26:
         return None
 
-    pulses = data_to_pulses(data)
+    pulses = safe_pulses(data)
+    if pulses is None:
+        return None
     bits: list[int] = []
     index = 0
     while index + 1 < len(pulses):
@@ -700,6 +702,23 @@ def coolix_describe(word: int) -> str:
     return f"{mode}/{fan}" + (f"/{temp}C" if temp is not None else "")
 
 
+def safe_pulses(data: bytes) -> list[int] | None:
+    """Parse a packet into its pulse sequence without trusting its header.
+
+    Args:
+        data: Raw Broadlink packet.
+
+    Returns:
+        Durations in microseconds, or None for a truncated or malformed packet.
+    """
+    if len(data) < 4:
+        return None
+    try:
+        return data_to_pulses(data)
+    except (ValueError, IndexError):
+        return None
+
+
 def describe_code(data: bytes) -> str:
     """Interpret a raw packet as far as possible.
 
@@ -707,13 +726,16 @@ def describe_code(data: bytes) -> str:
         data: Raw Broadlink packet.
 
     Returns:
-        The Coolix interpretation, or a hint about the packet format.
+        The Coolix interpretation, or a hint about the packet format with
+        length and pulse count.
     """
     word = coolix_from_data(data)
     if word is not None:
         return f"Coolix 0x{word:06X} = {coolix_describe(word)}"
     kind = {0x26: "IR", 0xB2: "RF 433", 0xD7: "RF 315"}.get(data[0] if data else -1, "?")
-    return f"not Coolix ({kind}, {len(data)} bytes)"
+    pulses = safe_pulses(data)
+    shape = "malformed" if pulses is None else f"{len(pulses)} pulses"
+    return f"not Coolix ({kind}, {len(data)} bytes, {shape})"
 
 
 # Own code library. This is where learned codes end up — the device itself does
@@ -800,7 +822,10 @@ def resolve_code(spec: str) -> bytes:
     if spec in CODES:
         return bytes.fromhex(CODES[spec])
     try:
-        return bytes.fromhex(spec.strip())
+        data = bytes.fromhex(spec.strip())
+        if not data:
+            raise ValueError("empty")
+        return data
     except ValueError:
         raise ValueError(
             f"{spec!r} is neither a name from CODES nor valid hex. Known: {', '.join(sorted(CODES))}"
@@ -1652,8 +1677,9 @@ def decode(
         logger.error(str(exc))
         raise typer.Exit(code=2) from exc
 
-    pulses = data_to_pulses(data)
-    typer.echo(f"type        0x{data[0]:02X}   length {len(data)} bytes, {len(pulses)} pulses")
+    pulses = safe_pulses(data)
+    shape = "malformed pulse data" if pulses is None else f"{len(pulses)} pulses"
+    typer.echo(f"type        0x{data[0]:02X}   length {len(data)} bytes, {shape}")
     typer.echo(f"meaning     {describe_code(data)}")
     word = coolix_from_data(data)
     if word is not None:
