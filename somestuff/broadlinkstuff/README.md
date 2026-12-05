@@ -15,20 +15,25 @@ air conditioners, **compute** the complete state matrix instead of learning all
     broadcast fallback. Commands: `devices`, `sensors` (temperature/humidity),
     `discover`, `rename`.
   - **IR/RF learning** — `learn-ir` and `learn-rf` print the learned code as hex
-    on stdout; `send` transmits a named code from the built-in `CODES` library or
-    raw hex, `codes` lists the library, `decode` analyses a packet without a
-    device.
+    on stdout and, with `--save NAME`, store it as `broadlink.codes.NAME` in
+    `broadlink.local.yaml`; `send` transmits a named code (built-in `CODES` plus
+    your own `broadlink.codes`) or raw hex, `codes` lists the library, `decode`
+    analyses a packet without a device — Coolix or not.
   - **Coolix (Midea) climate codec** — `climate` computes mode × fan ×
     temperature codes, `special` sends the commands that are not a state (`off`,
     `swing`, `sleep`, ...), `selftest` checks the generator against learned
     reference codes.
   - **Dry-run** — `--dry-run` sends nothing and only shows what would be sent.
-- **`ac_api.py`** — a small FastAPI in front of per-room shell scripts
-  (`activate_`/`deactivate_`/`gettemp_ac_<room>.sh`). Rooms are discovered from
-  the script directory, so a new room is three scripts, not a code change. The
-  scripts can be anything that drives the blaster (`broadlinkhelper`, a
-  `podman run`, ...); calls are serialised per room so two IR bursts never
-  interleave at one device. Needs the `api` extra.
+- **`blremote_api.py`** — `blremote`, one FastAPI for every appliance behind
+  the RM4s (air conditioners, an HDMI switch, ...). Rooms, appliances and
+  actions come from the `blremote:` section of `broadlink.local.yaml`; each action is an argv run behind a shared
+  command prefix (`broadlinkhelper` by default). Calls are serialised **per
+  RM4**, so two IR bursts never interleave at one blaster. Also serves the
+  `ac_api` routes unchanged. Needs the `api` extra.
+- **`ac_api.py`** — predecessor of `blremote`: a small FastAPI in front of
+  per-room shell scripts (`activate_`/`deactivate_`/`gettemp_ac_<room>.sh`),
+  serialised per room. Kept for local `podman run` setups; new deployments use
+  `blremote`. Needs the `api` extra.
 
 Logging (loguru, with an intercept for stdlib `logging` from `broadlink`) and the
 startup banner are shared via `somestuff.broadlinkstuff`.
@@ -37,7 +42,7 @@ startup banner are shared via `somestuff.broadlinkstuff`.
 
 ```bash
 pip install somestuff-broadlinkstuff          # CLI only
-pip install 'somestuff-broadlinkstuff[api]'   # + broadlink-ac-api (fastapi, uvicorn)
+pip install 'somestuff-broadlinkstuff[api]'   # + broadlink-remote-api, broadlink-ac-api (fastapi, uvicorn)
 ```
 
 `somestuff` is a PEP 420 namespace; the package is imported as
@@ -59,8 +64,9 @@ broadlinkhelper sensors                    # temperature/humidity, all of them
 broadlinkhelper sensors Lounge --json      # one device, machine-readable
 broadlinkhelper discover                   # broadcast + config block
 broadlinkhelper learn-ir Lounge            # press a button, hex comes out
+broadlinkhelper learn-ir Lounge --save hdmi_power   # ... and store it in broadlink.local.yaml
 broadlinkhelper learn-rf Lounge            # needs a device with an RF part
-broadlinkhelper send Lounge off            # code from CODES
+broadlinkhelper send Lounge off            # code from CODES / broadlink.codes
 broadlinkhelper send Lounge 2600ca00...    # raw hex
 broadlinkhelper climate Lounge --temp 23   # Coolix computed
 broadlinkhelper special Lounge swing       # swing on/off (toggle)
@@ -79,16 +85,124 @@ Subcommands:
 | `sensors`  | Temperature/humidity of one device or all of them; `--json` keys the output by device name. |
 | `discover` | Broadcast search; prints a ready-made YAML block (`--timeout`, default 5 s).                |
 | `rename`   | Write the name the device carries itself (`--yes`/`-y` skips the confirmation).             |
-| `learn-ir` | Learn an IR code, hex on stdout (`--timeout`, default 30 s).                                |
-| `learn-rf` | Learn an RF code, hex on stdout (`--timeout` per phase, default 30 s).                      |
+| `learn-ir` | Learn an IR code, hex on stdout (`--timeout`, default 30 s; `--save NAME`, `--force`).      |
+| `learn-rf` | Learn an RF code, hex on stdout (`--timeout` per phase, default 30 s; `--save`, `--force`). |
 | `send`     | Send a named code or raw hex (`--repeat`/`-n`, `--delay`, default 0.5 s).                   |
 | `climate`  | Send a computed Coolix state (`--mode`/`-m`, `--temp`/`-t` 17..30, `--fan`/`-f`).           |
 | `special`  | Send a Coolix special command (`--repeat`/`-n`, `--delay`, default 0.8 s).                  |
-| `codes`    | List the code library with its Coolix interpretation (optional filter, `--hex`).            |
-| `decode`   | Analyse a named code or raw hex; no device needed.                                          |
+| `codes`    | List the code library with its interpretation (optional filter, `--hex`).                   |
+| `decode`   | Analyse a named code or raw hex: Coolix word, or "not Coolix" with length and pulse count.  |
 | `selftest` | Check the Coolix generator against the learned reference codes; exit code 1 on failure.     |
 
-### AC API
+### blremote API
+
+```bash
+broadlink-remote-api                                          # 127.0.0.1:8099, ./broadlink.local.yaml
+BLREMOTE_CONFIG=/app/broadlink.local.yaml broadlink-remote-api --listen-host 0.0.0.0
+python3 -m somestuff.broadlinkstuff.blremote_api --log-level debug
+
+curl -s localhost:8099/v1/rooms | jq
+curl -sX POST localhost:8099/v1/lounge/hdmi/input_1 | jq
+curl -s localhost:8099/v1/lounge/sensors | jq
+```
+
+The `blremote:` section lives next to `broadlink:` in `broadlink.local.yaml` — one
+gitignored file for devices, codes and rooms; each loader reads only its own
+section. It is validated by pydantic at startup; a change needs a restart:
+
+```yaml
+blremote:
+  # argv prefix of every call; locally e.g. a `podman run ...`
+  command: ["python3", "-m", "somestuff.broadlinkstuff.broadlinkhelper", "--no-rediscover", "--timeout", "5"]
+  rooms:
+    lounge:
+      device: Lounge            # RM4 name: lock key and the device `sensors` reads
+      sensors: true             # GET .../sensors -> command + ["sensors", device, "--json"]
+      appliances:
+        ac:
+          actions:
+            "on":  ["send", "Lounge", "cool_23_noflapmove"]
+            "off": ["special", "Lounge", "off"]
+        hdmi:
+          actions:
+            power:   ["send", "Lounge", "hdmi_power"]
+            input_1: ["send", "Lounge", "hdmi_input_1"]
+            input_2: ["send", "Lounge", "hdmi_input_2"]
+    serverraum:
+      device: Serverraum
+      sensors: true
+      appliances:
+        ac:
+          actions:
+            "on":  ["send", "Serverraum", "cool_23_noflapmove"]
+            "off": ["special", "Serverraum", "off"]
+```
+
+| Field                                   | Meaning                                                                            |
+|-----------------------------------------|------------------------------------------------------------------------------------|
+| `command`                               | argv prefix, at least one element; default as above. No shell is involved.         |
+| `rooms.<room>.device`                   | RM4 the room's appliances hang on; calls with the same `device` run one at a time. |
+| `rooms.<room>.sensors`                  | `true` enables `GET /v1/<room>/sensors` (and `/rooms/<room>/temp`); default false. |
+| `rooms.<room>.appliances.<app>.actions` | action -> argv appended to `command`; at least one action per appliance.           |
+
+Room, appliance and action names are slugs (`[a-z0-9_-]+`); unknown keys are
+an error. **Quote `"on"` and `"off"`**: the file is read as YAML 1.2, where
+they are strings, but a YAML 1.1 writer (PyYAML, `%YAML 1.1`) makes them
+booleans — such a key, or any other non-string key, aborts the start with a
+message naming its location instead of being reinterpreted.
+
+| Route                                  | Purpose                                                                       |
+|----------------------------------------|-------------------------------------------------------------------------------|
+| `GET /healthz`                         | Liveness, config path, number of rooms and actions (touches no hardware).     |
+| `GET /v1/rooms`                        | Rooms -> `device`, `sensors`, `appliances` -> list of actions.                |
+| `POST /v1/{room}/{appliance}/{action}` | Run `command + argv`; returns room, appliance, action, device, stdout.        |
+| `GET /v1/{room}/sensors`               | `command + ["sensors", device, "--json"]`, parsed (temperature, humidity).    |
+| `GET /rooms`                           | `ac_api`-compatible: `[{name, actions}]`, actions from `ac` on/off + sensors. |
+| `POST /rooms/{room}/on`, `/off`        | `ac_api`-compatible: appliance `ac`, action `on`/`off`, same payload.         |
+| `GET /rooms/{room}/temp`               | `ac_api`-compatible: = sensors, same payload.                                 |
+
+The compatibility routes return the same fields and status codes as `ac_api`;
+a room shows up in `/rooms` only when it has `ac` `on`/`off` actions or sensors.
+
+**Locking:** one `asyncio.Lock` per `device`. Rooms and appliances on the same
+RM4 queue behind each other (the log line says how long a call waited), calls
+to different RM4s run concurrently.
+
+**Execution:** one subprocess per call in its own process group, no shell. A
+non-zero exit becomes `502` with stderr, a command that cannot be started `502`
+as well, a timeout `504` — the whole process group gets SIGTERM (so a
+`podman run` stops its container) and SIGKILL 5 s later. Unknown room,
+appliance or action is `404`. Every call is logged with room, appliance,
+action, device, exit code and duration.
+
+| Variable               | Option          | Default                | Meaning                                                  |
+|------------------------|-----------------|------------------------|----------------------------------------------------------|
+| `BLREMOTE_CONFIG`      | `--config`      | `broadlink.local.yaml` | File with the `blremote:` section (relative to the CWD). |
+| `BLREMOTE_LISTEN_HOST` | `--listen-host` | `127.0.0.1`            | Bind address.                                            |
+| `BLREMOTE_LISTEN_PORT` | `--listen-port` | `8099`                 | Bind port.                                               |
+| `BLREMOTE_TIMEOUT`     | `--timeout`     | `90`                   | Seconds before a command's process group dies.           |
+| `BLREMOTE_LOG_LEVEL`   | `--log-level`   | `info`                 | `debug` also enables the uvicorn access log.             |
+
+There is no authentication: bind to localhost (the default) or put it behind
+something that has any.
+
+#### Teaching it a new device
+
+```bash
+broadlinkhelper learn-ir Lounge --save hdmi_input_1     # press the button on the original remote
+broadlinkhelper decode hdmi_input_1                     # "not Coolix (IR, ... bytes, ... pulses)"
+$EDITOR broadlink.local.yaml                            # blremote: ... hdmi: actions: input_1: ["send", "Lounge", "hdmi_input_1"]
+# restart broadlink-remote-api, then
+curl -sX POST localhost:8099/v1/lounge/hdmi/input_1 | jq
+```
+
+The code lands in the `broadlink.local.yaml` the helper read (or a new one in
+the CWD); wherever `blremote` runs the helper needs that file too.
+
+### AC API (predecessor of blremote)
+
+`ac_api` is superseded by `blremote`, which serves the same routes; it stays
+for local setups that drive the blaster through `podman run` scripts.
 
 ```bash
 broadlink-ac-api                                              # 127.0.0.1:8099, scripts from ~/.local/bin
@@ -180,6 +294,30 @@ broadlink:
 
 The key (`Lounge`) is how you address the device on the command line; it is
 independent of the name the device carries itself (see `rename`).
+
+### Own codes
+
+Learned codes that are not computable (an HDMI switch, a TV, ...) go into
+`broadlink.codes` — name -> hex, typically in `broadlink.local.yaml`, so they
+stay out of the published package:
+
+```yaml
+broadlink:
+  codes:
+    hdmi_power: "2600500000012a9412..."
+    hdmi_input_1: "2600500000012894..."
+```
+
+They are added to the built-in `CODES` at runtime; `send`, `codes` and `decode`
+take the name. Names are `[a-z0-9_-]+`, values valid hex (quote them, an
+unquoted digits-only value would be read as a number). A name that already
+exists among the built-in codes is an error, not an override.
+
+`learn-ir DEVICE --save NAME` (and `learn-rf`) writes the learned code there:
+into the `broadlink.local.yaml` that was loaded, or a new one in the CWD when
+none was. The file is updated round-trip, so comments and order survive; the
+hex still goes to stdout and the written file is logged on stderr. An existing
+`NAME` is refused before learning starts unless `--force` is given.
 
 ### Environment variables
 

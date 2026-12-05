@@ -14,7 +14,7 @@ Quick links:
 - CI: mypy + pytest, and a multi‑arch Docker build/push workflow (see badges above)
 
 Contents overview (Python packages/modules):
-- `broadlinkstuff`: Broadlink RM4 IR/RF blaster — learn/send codes, compute the full Coolix (Midea) climate matrix, and a small HTTP API (`ac_api`) in front of per-room scripts
+- `broadlinkstuff`: Broadlink RM4 IR/RF blaster — learn/send/store codes, compute the full Coolix (Midea) climate matrix, and an HTTP API (`blremote`) for every appliance behind the RM4s (`ac_api` is its predecessor)
 - `dnsstuff`: SPF resolution helper and ipset updater for allow‑listing email senders (e.g. pcbway.com)
 - `ecowittstuff`: simple client/types for Ecowitt weather station API
 - `gcalstuff`: CLI tool for creating Google Calendar events with day‑view confirmation
@@ -94,19 +94,21 @@ sudo python -m somestuff.dhcpstuff -i eth0 -a efi64
 ### broadlinkstuff
 Talk to Broadlink RM4 IR/RF blasters: address devices without a broadcast, learn IR/RF codes, send stored or raw codes, and compute Midea/Coolix air-conditioner codes instead of learning all 280 mode x fan x temperature combinations by hand.
 
-- Entrypoints: `somestuff/broadlinkstuff/broadlinkhelper.py` (CLI), `somestuff/broadlinkstuff/ac_api.py` (FastAPI, extra `api`)
+- Entrypoints: `somestuff/broadlinkstuff/broadlinkhelper.py` (CLI), `somestuff/broadlinkstuff/blremote_api.py` (FastAPI, extra `api`), `somestuff/broadlinkstuff/ac_api.py` (predecessor of `blremote_api`)
 - CLI usage:
 ```bash
 python -m somestuff.broadlinkstuff.broadlinkhelper devices
 python -m somestuff.broadlinkstuff.broadlinkhelper learn-ir Lounge
 python -m somestuff.broadlinkstuff.broadlinkhelper climate Lounge --mode heat --temp 23
 python -m somestuff.broadlinkstuff.broadlinkhelper special Lounge swing
-AC_API_SCRIPT_DIR=/opt/ac-scripts python -m somestuff.broadlinkstuff.ac_api --listen-host 0.0.0.0   # REST: /rooms, /rooms/<room>/{on,off,temp}
+python -m somestuff.broadlinkstuff.broadlinkhelper learn-ir Lounge --save hdmi_input_1   # stored in broadlink.local.yaml
+python -m somestuff.broadlinkstuff.blremote_api --listen-host 0.0.0.0   # /v1/rooms, /v1/<room>/<appliance>/<action> + ac_api routes
 ```
 - Config: own YAML files, independent of the repo-wide `config.yaml` — `somestuff/broadlinkstuff/broadlink.yaml` (documented sample, committed) with `broadlink.local.yaml` (real devices, gitignored, taken from the current working directory) merged over it. No devices configured means every command falls back to a broadcast search; `discover` prints a ready-made YAML block to paste in.
 - Logs go to stderr, payload (learned hex, config line, code listings) to stdout, so `learn-ir` can be piped.
 - `selftest` verifies the Coolix generator against the learned reference codes; `decode` analyses any packet without touching hardware.
-- `ac_api` discovers rooms from `activate_`/`deactivate_`/`gettemp_ac_<room>.sh` in a script directory, serialises calls per room and maps script failures to 502/504; no auth, bind to localhost or front it.
+- `blremote` reads rooms -> appliances -> actions (argv behind a `broadlinkhelper` command prefix) from the `blremote:` section of `broadlink.local.yaml`, serialises calls per RM4 device, kills a timed-out process group and serves the `ac_api` routes unchanged; no auth.
+- `ac_api` (predecessor) discovers rooms from `activate_`/`deactivate_`/`gettemp_ac_<room>.sh` in a script directory, serialises calls per room and maps script failures to 502/504; no auth, bind to localhost or front it.
 - Usefulness: script IR/RF devices (air conditioning, TVs) from Python or a shell without the vendor cloud, and generate every climate code instead of learning it.
 
 
