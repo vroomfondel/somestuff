@@ -209,7 +209,17 @@ document passes `/added` once, whether it came by mail, folder, scan or upload. 
 not run plugins (that would run them twice). A failing plugin is logged and reported in the webhook
 answer; it does not fail the webhook, so Paperless does not retry and other plugins do not run again.
 
-## Configuration
+## Deployment
+
+[`somestuff_paperless_hook_deployment.yml`](somestuff_paperless_hook_deployment.yml) is a complete example for
+Kubernetes next to Paperless-ngx: Secret (API token, hook token, IMAP password), ConfigMap with `rules.toml` and
+`companies.toml`, ConfigMap with a plugin, Deployment with the `xomoxcc/somestuff` image and Service. Its header lists
+what has to exist in Paperless (fields, tags, groups, the two webhook workflows). Points that matter:
+
+- exactly one replica with `strategy: Recreate`, two pods would process every mail and intake file twice;
+- the config directory is mounted at `/config` (`HOOK_CONFIG_DIR`), not `/app`, which holds the code;
+- the intake directory is not Paperless's consume directory, and UID 1200 needs write access to it.
+
 
 `companies.toml` and `rules.toml` from `--config-dir` are merged and validated (unknown keys and
 broken regexes stop the start). See the sample `rules.toml` for every key.

@@ -1,0 +1,257 @@
+---
+# paperless-hook next to Paperless-ngx (see somestuff/paperlessstuff/README.md).
+# Webhook service (company fields -> company tags + view groups), periodic sweep, IMAP mail intake,
+# NFS folder intake and a plugin directory, all in one pod.
+#
+# Prerequisites:
+#   - Paperless-ngx in namespace 'paperless', reachable as service 'paperless' on port 8000
+#   - in Paperless (names must match the TOML below):
+#       select fields "Company", "Company 2" with one option per company,
+#       text fields "Mail Subject", "Mail Sender", "Mail Recipients", "Intake Folder",
+#       tags "Private", "Source: Mail", "Source: Folder", "paperless-gpt-auto", "paperless-gpt-ocr",
+#       one group and one tag per company (companies.toml)
+#   - an API token of a Paperless user that may edit all documents
+#   - two workflows with a webhook action, JSON body {"doc_id": "{{ doc_id }}"} and header X-Hook-Token:
+#       trigger "Document Added"   -> http://paperless-hook.paperless.svc.cluster.local:8080/added
+#       trigger "Document Updated" -> http://paperless-hook.paperless.svc.cluster.local:8080/updated
+#   - the Paperless mail rule switched off (the hook fetches the mails now)
+#   - the intake directory is NOT Paperless's consume directory, otherwise both grab the same files
+#
+# Exactly one replica: two pods would process every mail and every intake file twice.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: paperless-hook-secrets
+  namespace: paperless
+type: Opaque
+stringData:
+  PAPERLESS_API_TOKEN: "replace-with-paperless-api-token"
+  HOOK_TOKEN: "replace-with-a-long-random-string"
+  IMAP_PASSWORD: "replace-with-imap-password"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paperless-hook-config
+  namespace: paperless
+data:
+  companies.toml: |
+    [[companies]]
+    label = "ACME"           # option label in "Company" / "Company 2"
+    group = "ACME"           # Paperless group that gets view permission
+    tag   = "ACME"           # company tag
+
+    [[companies]]
+    label = "Globex Corp"
+    group = "Globex"
+    tag   = "Globex"         # plus detail / folder segment "globex" resolves via the tag
+  rules.toml: |
+    [fields]
+    company  = "Company"
+    company2 = "Company 2"
+
+    [tags]
+    private = "Private"
+
+    [behavior]
+    strip_groups_without_company = true
+
+    [sweep]
+    interval_seconds = 600
+    buffer_seconds   = 120
+
+    [mail]
+    security     = "starttls"           # IMAP_SECURITY overrides; port defaults to 143 here
+    idle         = true
+    max_age_days = 30
+    folder_done          = "Processed"
+    folder_no_attachment = "No Attachment"
+    folder_error         = "Error"
+    folder_rejected      = "Rejected"
+    allowed_senders = []                # e.g. ["@example.com"]
+    tags = ["Source: Mail", "paperless-gpt-auto", "paperless-gpt-ocr"]
+
+    [mail.fields]
+    subject    = "Mail Subject"
+    sender     = "Mail Sender"
+    recipients = "Mail Recipients"
+
+    [mail.plus]
+    enabled = true
+    address = "paperless@example.com"   # paperless+acme.globex@example.com -> ACME + Globex
+
+    [[mail.route]]
+    name = "invoices from the accounting address"
+    recipient = 'invoices@example\.com'
+    set_company = "ACME"
+    add_tags = ["Invoice"]
+
+    [folder]
+    interval_seconds = 30
+    retention_days   = 30
+    tags  = ["Source: Folder", "paperless-gpt-auto", "paperless-gpt-ocr"]
+    field = "Intake Folder"             # acme/invoices/scan.pdf -> "acme/invoices" -> company ACME
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paperless-hook-plugins
+  namespace: paperless
+data:
+  log_new_documents.py: |
+    from loguru import logger as glogger
+
+    from somestuff.paperlessstuff.plugins import DocumentEvent
+
+    logger = glogger.bind(classname="log_new_documents")
+
+
+    def on_added(event: DocumentEvent) -> None:
+        logger.info(f"new document {event.doc_id}: {event.document.title} ({'; '.join(event.decision.notes)})")
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: paperless-hook
+  namespace: paperless
+  labels:
+    app: paperless-hook
+  annotations:
+    keel.sh/policy: force
+    keel.sh/match-tag: "true"
+    keel.sh/pollSchedule: "@every 5m"
+    keel.sh/trigger: poll
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: paperless-hook
+  template:
+    metadata:
+      labels:
+        app: paperless-hook
+    spec:
+      restartPolicy: Always
+      securityContext:
+        runAsUser: 1200
+        runAsGroup: 1201
+        fsGroup: 1201
+      containers:
+        - name: paperless-hook
+          image: xomoxcc/somestuff:latest
+          command: [ "tini", "--", "python3", "-m", "somestuff.paperlessstuff" ]
+          env:
+            # ── Paperless + webhook ──────────────────────────────────────────
+            - name: PAPERLESS_BASE_URL
+              value: "http://paperless.paperless.svc.cluster.local.:8000"
+            - name: PAPERLESS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-hook-secrets
+                  key: PAPERLESS_API_TOKEN
+            - name: HOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-hook-secrets
+                  key: HOOK_TOKEN
+            # /app holds the code; mounting the config there would hide /app/somestuff
+            - name: HOOK_CONFIG_DIR
+              value: /config
+            - name: HOOK_PLUGIN_DIR
+              value: /plugins
+            - name: HOOK_DRY_RUN
+              value: "0"                    # "1": log only, IMAP read-only, no uploads/moves
+            - name: HOOK_LOG_LEVEL
+              value: info
+            # ── mail intake ──────────────────────────────────────────────────
+            - name: HOOK_MAIL_INTAKE
+              value: "1"
+            - name: IMAP_HOST
+              value: "mail.example.com"
+            - name: IMAP_USER
+              value: "paperless@example.com"
+            - name: IMAP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-hook-secrets
+                  key: IMAP_PASSWORD
+            # - name: IMAP_SECURITY             # overrides [mail] security: tls | starttls | none
+            #   value: starttls
+            # - name: IMAP_PORT
+            #   value: "143"
+            # ── folder intake ────────────────────────────────────────────────
+            - name: HOOK_FOLDER_INTAKE
+              value: "1"
+            - name: HOOK_INTAKE_DIR
+              value: /intake
+            # ── misc ─────────────────────────────────────────────────────────
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: TZ
+              value: "Europe/Berlin"
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: plugins
+              mountPath: /plugins
+              readOnly: true
+            - name: intake
+              mountPath: /intake
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi             # attachments are held in memory during upload
+      volumes:
+        - name: config
+          configMap:
+            name: paperless-hook-config
+        - name: plugins
+          configMap:
+            name: paperless-hook-plugins
+        # The hook moves files into .processed/.error/.rejected, so UID 1200 needs write access.
+        - name: intake
+          hostPath:
+            path: /mnt/nfs/paperless_shared/intake
+            type: DirectoryOrCreate
+        # alternative without a node mount:
+        # - name: intake
+        #   nfs:
+        #     server: nfs.example.com
+        #     path: /export/paperless_shared/intake
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: paperless-hook
+  namespace: paperless
+  labels:
+    app: paperless-hook
+spec:
+  selector:
+    app: paperless-hook
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+# Cluster-internal only: Paperless calls the webhooks, nobody else needs to reach the hook.
