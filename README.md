@@ -29,7 +29,7 @@ Contents overview (Python packages/modules):
 - `uptimekumastuff`: Uptime‑Kuma export/import — pull the complete state (monitors, notifications, tags, status pages) via the Socket.IO API and write it into another instance
 - `oepnvstuff`: GTFS‑Realtime coverage checker — validates whether an open GTFS‑RT feed actually carries real‑time data for configurable lines/stations, with watch mode, departure board and MQTT publishing
 - `mqttwebstuff`: live web view onto arbitrary MQTT streams — mountable mapper plugins (filter/map per message), server‑side last‑value cache, SSE push to an htmx/PicoCSS frontend; ships an oepnv departure‑board plugin and a generic view (indented topic tree by default, flat JSON cards via `--view flat`)
-- `paperlessstuff`: Paperless‑ngx webhook service (FastAPI) — keeps company tags and view groups in step with the "Firma"/"Firma 2" select fields, fills them from origin rules, plus addresses and intake folders; own IMAP (IDLE) and folder intake, plugin directory, periodic sweep
+- `paperlessstuff`: Paperless‑ngx webhook service (FastAPI) — keeps company tags and view groups in step with two company select fields, fills them from origin rules, plus addresses and intake folders; own IMAP (IDLE) and folder intake, plugin directory, periodic sweep; `jira2paperless` importer
 - `sipstuff`: **moved to standalone repo** — [github.com/vroomfondel/sipstuff](https://github.com/vroomfondel/sipstuff) (see [`sipstuff/README.md`](sipstuff/README.md))
 - Shared config: `somestuff/corestuff/` (`config.py`, `helper.py`, `config.yaml` sample), optional `config.local.yaml` in the working directory, scripts
 - External packages: `mqttstuff` and `reputils` (via PyPI)
@@ -192,13 +192,15 @@ Read Netatmo measurements and provide a deployment example.
 
 
 ### paperlessstuff
-Webhook service for Paperless‑ngx: company tags and document visibility follow two select custom fields ("Firma", "Firma 2"); mail routes, origin rules, the plus‑address rule and the folder segment rule fill those fields on newly added documents. Own IMAP mail intake (IDLE, attachment selection like Paperless) and polled folder intake replace the Paperless mail fetcher and consume folder; a plugin directory runs `on_added`/`on_updated` per document.
+Webhook service for Paperless‑ngx: company tags and document visibility follow two select custom fields (first/second company); mail routes, origin rules, the plus‑address rule and the folder segment rule fill those fields on newly added documents. Own IMAP mail intake (IDLE, attachment selection like Paperless) and polled folder intake replace the Paperless mail fetcher and consume folder; a plugin directory runs `on_added`/`on_updated` per document. `jira2paperless` copies Jira Server attachments into Paperless.
 
-- Entrypoints: `somestuff/paperlessstuff/hook.py` (pure `decide()`, sweep), `somestuff/paperlessstuff/hook_api.py` (FastAPI + Typer CLI `paperless-hook`, extra `api`), `mail/`, `folder/`, `plugins.py`
+- Entrypoints: `somestuff/paperlessstuff/hook.py` (pure `decide()`, sweep), `somestuff/paperlessstuff/hook_api.py` (FastAPI + Typer CLI `paperless-hook`, extra `api`), `mail/`, `folder/`, `plugins.py`, `jira2paperless/` (CLI `jira2paperless`, extra `jira`)
 - CLI usage:
 ```
 PAPERLESS_API_TOKEN=... HOOK_TOKEN=... python -m somestuff.paperlessstuff --config-dir ./paperless-hook
 PAPERLESS_API_TOKEN=... python -m somestuff.paperlessstuff --sweep-once --dry-run
+HOOK_MAIL_INTAKE=1 IMAP_HOST=... IMAP_USER=... IMAP_PASSWORD=... IMAP_SECURITY=starttls python -m somestuff.paperlessstuff
+HOOK_FOLDER_INTAKE=1 HOOK_INTAKE_DIR=/intake HOOK_PLUGIN_DIR=/plugins python -m somestuff.paperlessstuff
 ```
 - Config: `rules.toml` + `companies.toml` in `--config-dir` (sample `rules.toml` in the package); IDs are resolved by name at runtime.
 - Usefulness: replace Paperless workflows that can only add tags/permissions with one idempotent service that also removes stale company tags and groups. Details: `somestuff/paperlessstuff/README.md`.
