@@ -151,12 +151,14 @@ def create_app(
         sweep_buffer: Overlap of the incremental sweep.
         mail_intake: Mail intake to run in a thread, or ``None``.
         folder_intake: Folder intake to run in a thread, or ``None``.
-        plugins: Plugin manager, or ``None``.
+        plugins: Plugin manager, or ``None``; also receives every decision (``on_decision``).
 
     Returns:
         The app.
     """
     threads: dict[str, threading.Thread] = {}
+    if plugins is not None:
+        hook.decision_listener = plugins.run_decision
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -385,7 +387,10 @@ def serve(
         logger.error(f"configuration in {config_dir} invalid:\n{e}")
         raise typer.Exit(code=2) from e
     hook = Hook(Api(base_url, api_token), cfg, dry_run=dry_run)
+    plugins = PluginManager(plugin_dir.expanduser()) if plugin_dir is not None else None
     if sweep_once:
+        if plugins is not None:
+            hook.decision_listener = plugins.run_decision
         st = hook.sweep(None)
         typer.echo(json.dumps({**st.summary(), "examples": st.examples}, indent=1, ensure_ascii=False))
         return
@@ -411,7 +416,6 @@ def serve(
             logger.error("HOOK_FOLDER_INTAKE=1 but HOOK_INTAKE_DIR missing")
             raise typer.Exit(code=2)
         folder = FolderIntake(hook, cfg.folder, intake_dir.expanduser())
-    plugins = PluginManager(plugin_dir.expanduser()) if plugin_dir is not None else None
     logger.info(
         f"config {config_dir}, paperless {base_url}, dry_run={dry_run}, mail={intake is not None}, "
         f"folder={folder.root if folder is not None else '-'}, "

@@ -1,13 +1,20 @@
 """Plugin directory for paperless-hook.
 
 Every ``*.py`` file in the plugin directory (files starting with ``_`` excluded) is loaded as a
-module, in file name order, and reloaded when its modification time changes. A plugin defines
-``on_added(event)`` and/or ``on_updated(event)``; both get a :class:`DocumentEvent`.
+module, in file name order, and reloaded when its modification time changes. A plugin defines any
+of these handlers:
 
-The handlers run after the hook applied its own decision, only for the ``/added`` and
-``/updated`` webhooks (not for the sweep or the mail intake, which would run them twice).
-A failing plugin is logged and does not fail the webhook, so Paperless does not retry it and
-the other plugins do not run again. Example::
+* ``on_added(event)`` / ``on_updated(event)`` get a :class:`DocumentEvent`. They run after the hook
+  applied its own decision, only for the ``/added`` and ``/updated`` webhooks (not for the sweep or
+  the intakes, which would run them twice).
+* ``on_decision(event)`` gets a :class:`~somestuff.paperlessstuff.hook.DecisionEvent` wherever a
+  decision is made (``added``, ``updated``, ``mail``, ``folder``, ``sweep``), when rules were
+  evaluated or something changed; ``event.decision.trace`` records every rule step
+  (see ``examples/plugins/rule_trace.py``).
+
+Handlers can run concurrently (webhook, intake and sweep threads). A failing plugin is logged and
+does not fail the webhook, so Paperless does not retry it and the other plugins do not run again.
+Example::
 
     # plugins/notify.py
     from somestuff.paperlessstuff.plugins import DocumentEvent
@@ -28,12 +35,13 @@ from typing import Literal
 from loguru import logger as glogger
 
 from somestuff.paperlessstuff.api import Api, DocumentObject
-from somestuff.paperlessstuff.hook import Decision
+from somestuff.paperlessstuff.hook import Decision, DecisionEvent
 
 logger = glogger.bind(classname="plugins")
 
 type EventKind = Literal["added", "updated"]
 type Handler = Callable[[DocumentEvent], object]
+type DecisionHandler = Callable[[DecisionEvent], object]
 
 MODULE_PREFIX = "paperless_hook_plugin_"
 
@@ -68,12 +76,14 @@ class Plugin:
         path: File path.
         mtime_ns: Modification time at load.
         handlers: Event kind -> handler.
+        on_decision: Decision handler.
     """
 
     name: str
     path: Path
     mtime_ns: int
     handlers: dict[EventKind, Handler] = field(default_factory=dict)
+    on_decision: DecisionHandler | None = None
 
 
 @dataclass
@@ -116,6 +126,19 @@ def _load_module(name: str, path: Path) -> ModuleType:
         sys.modules.pop(module_name, None)
         raise
     return module
+
+
+def _decision_handler(module: ModuleType) -> DecisionHandler | None:
+    """``on_decision`` of a module.
+
+    Args:
+        module: Plugin module.
+
+    Returns:
+        The callable or ``None``.
+    """
+    fn: object = getattr(module, "on_decision", None)
+    return fn if callable(fn) else None
 
 
 def _handlers(module: ModuleType) -> dict[EventKind, Handler]:
@@ -167,15 +190,18 @@ class PluginManager:
                 if cur is not None and cur.mtime_ns == mtime:
                     continue
                 try:
-                    handlers = _handlers(_load_module(path.stem, path))
+                    module = _load_module(path.stem, path)
+                    handlers = _handlers(module)
+                    on_decision = _decision_handler(module)
                 except Exception as e:
                     logger.error(f"plugin {path.name} not loaded: {type(e).__name__}: {e}")
                     self.plugins.pop(path, None)
                     continue
-                if not handlers:
-                    logger.warning(f"plugin {path.name}: neither on_added nor on_updated")
-                self.plugins[path] = Plugin(path.stem, path, mtime, handlers)
-                logger.info(f"plugin {path.stem} {'loaded' if cur is None else 'reloaded'}: {sorted(handlers)}")
+                if not handlers and on_decision is None:
+                    logger.warning(f"plugin {path.name}: none of on_added, on_updated, on_decision")
+                self.plugins[path] = Plugin(path.stem, path, mtime, handlers, on_decision)
+                kinds = sorted(handlers) + (["decision"] if on_decision is not None else [])
+                logger.info(f"plugin {path.stem} {'loaded' if cur is None else 'reloaded'}: {kinds}")
             return [self.plugins[p] for p in paths if p in self.plugins]
 
     @property
@@ -202,5 +228,28 @@ class PluginManager:
                 results.append(PluginResult(plugin.name, True))
             except Exception as e:
                 logger.error(f"doc={event.doc_id} plugin {plugin.name} failed: {type(e).__name__}: {e}")
+                results.append(PluginResult(plugin.name, False, f"{type(e).__name__}: {e}"[:200]))
+        return results
+
+    def run_decision(self, event: DecisionEvent) -> list[PluginResult]:
+        """Run the ``on_decision`` handlers for one decision, in file name order.
+
+        Args:
+            event: Decision event.
+
+        Returns:
+            One result per plugin with an ``on_decision`` handler.
+        """
+        results: list[PluginResult] = []
+        for plugin in self.refresh():
+            if plugin.on_decision is None:
+                continue
+            try:
+                plugin.on_decision(event)
+                results.append(PluginResult(plugin.name, True))
+            except Exception as e:
+                logger.error(
+                    f"doc={event.doc_id} source={event.source} plugin {plugin.name} failed: {type(e).__name__}: {e}"
+                )
                 results.append(PluginResult(plugin.name, False, f"{type(e).__name__}: {e}"[:200]))
         return results

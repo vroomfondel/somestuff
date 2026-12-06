@@ -16,7 +16,7 @@ as a no-op. HTTP service and CLI: :mod:`somestuff.paperlessstuff.hook_api`.
 import re
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -38,19 +38,23 @@ from somestuff.paperlessstuff.api import (
     PermissionSet,
     UserObject,
 )
-from somestuff.paperlessstuff.config import WILDCARD, HookConfig, OriginRule, RecipientMatch
+from somestuff.paperlessstuff.config import WILDCARD, HookConfig, OriginRule, RecipientMatch, SetMode
 
 __all__ = [
     "Api",
     "Company",
     "Ctx",
     "Decision",
+    "DecisionEvent",
+    "DecisionListener",
     "Doc",
     "Hook",
     "PaperlessError",
     "SweepStats",
+    "TraceStep",
     "company_keys",
     "decide",
+    "format_trace",
     "folder_segment",
     "plus_details",
     "recipient_matches",
@@ -101,6 +105,7 @@ class Ctx(BaseModel):
         companies: Label -> company.
         private_tag_id: Id of the private tag.
         tag_names: Tag id -> name.
+        group_ids: Group name -> id.
         user_names: User id -> username.
         user_ids: Username -> user id.
         correspondent_names: Correspondent id -> name.
@@ -110,10 +115,10 @@ class Ctx(BaseModel):
         field_ids: Custom field name -> id.
         mail_from_field: Name of the mail sender field.
         mail_to_field: Name of the mail recipients field.
-        plus_enabled: Apply the plus rule.
+        plus_mode: Plus rule fallback: ``off``, ``set`` or ``set_ifempty``.
         plus_address: Plain target address of the plus rule.
         folder_field: Name of the intake subfolder field.
-        folder_segment_enabled: Apply the folder segment rule.
+        folder_segment_mode: Folder segment fallback: ``off``, ``set`` or ``set_ifempty``.
     """
 
     model_config = ConfigDict(validate_assignment=True, arbitrary_types_allowed=True)
@@ -125,6 +130,7 @@ class Ctx(BaseModel):
     companies: dict[str, Company] = Field(default_factory=dict)
     private_tag_id: int | None = None
     tag_names: dict[int, str] = Field(default_factory=dict)
+    group_ids: dict[str, int] = Field(default_factory=dict)
     user_names: dict[int, str] = Field(default_factory=dict)
     user_ids: dict[str, int] = Field(default_factory=dict)
     correspondent_names: dict[int, str] = Field(default_factory=dict)
@@ -134,10 +140,10 @@ class Ctx(BaseModel):
     field_ids: dict[str, int] = Field(default_factory=dict)
     mail_from_field: str = "Mail Sender"
     mail_to_field: str = "Mail Recipients"
-    plus_enabled: bool = False
+    plus_mode: SetMode = "off"
     plus_address: str | None = None
     folder_field: str = "Intake Folder"
-    folder_segment_enabled: bool = False
+    folder_segment_mode: SetMode = "off"
 
     @property
     def company_group_ids(self) -> set[int]:
@@ -184,6 +190,23 @@ class Doc:
     fields: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class TraceStep:
+    """One step of the rule evaluation, for :func:`format_trace` and ``on_decision`` plugins.
+
+    Attributes:
+        rule: Rule name, ``plus`` or ``folder``.
+        step: ``condition``, ``match``, ``effect``, ``end_rules`` or ``fallback``.
+        what: What was checked or set, with the compared value.
+        result: Outcome, e.g. ``true``, ``no match``, ``set``, ``overwrote 'X'``, ``kept 'X' (not empty)``.
+    """
+
+    rule: str
+    step: str
+    what: str
+    result: str
+
+
 @dataclass
 class Decision:
     """Changes for one document.
@@ -198,6 +221,7 @@ class Decision:
         add_groups: View groups added (for logging).
         remove_groups: View groups removed (for logging).
         notes: Rule notes for the log.
+        trace: Step-by-step record of the rule evaluation.
     """
 
     doc_id: int
@@ -209,6 +233,18 @@ class Decision:
     add_groups: set[int] = field(default_factory=set)
     remove_groups: set[int] = field(default_factory=set)
     notes: list[str] = field(default_factory=list)
+    trace: list[TraceStep] = field(default_factory=list)
+
+    def step(self, rule: str, step: str, what: str, result: str) -> None:
+        """Append one trace step.
+
+        Args:
+            rule: Rule name, ``plus`` or ``folder``.
+            step: Step kind.
+            what: What was checked or set.
+            result: Outcome.
+        """
+        self.trace.append(TraceStep(rule, step, what, result))
 
     @property
     def noop(self) -> bool:
@@ -388,96 +424,212 @@ def _search(pattern: str, value: str | None) -> bool:
     return value is not None and re.search(pattern, value, re.I) is not None
 
 
-def _rule_matches(rule: OriginRule, doc: Doc, ctx: Ctx) -> bool:
-    """Check all conditions of an origin rule.
+def _rule_checks(rule: OriginRule, doc: Doc, ctx: Ctx) -> list[tuple[str, bool]]:
+    """Evaluate every condition of a rule.
 
     Args:
-        rule: Origin rule.
+        rule: Rule.
         doc: Document.
         ctx: Resolved context.
 
     Returns:
-        ``True`` when the rule has at least one condition and all hold.
+        One ``(description with the compared value, result)`` per condition, in a fixed order.
     """
     names = {ctx.tag_names.get(t, "") for t in doc.tags}
     recipients = split_addresses(doc.fields.get(ctx.mail_to_field))
-    checks: list[bool] = []
+    sender = doc.fields.get(ctx.mail_from_field)
+    folder = doc.fields.get(ctx.folder_field)
+    checks: list[tuple[str, bool]] = []
     if rule.match_tags_any is not None:
-        checks.append(bool(names & set(rule.match_tags_any)))
+        checks.append(
+            (f"match_tags_any {rule.match_tags_any} on tags {sorted(names)}", bool(names & set(rule.match_tags_any)))
+        )
     if rule.match_tags_all is not None:
-        checks.append(set(rule.match_tags_all) <= names)
+        checks.append(
+            (f"match_tags_all {rule.match_tags_all} on tags {sorted(names)}", set(rule.match_tags_all) <= names)
+        )
     if rule.match_owner is not None:
-        checks.append(doc.owner is not None and ctx.user_names.get(doc.owner) == rule.match_owner)
+        owner = ctx.user_names.get(doc.owner) if doc.owner is not None else None
+        checks.append((f"match_owner '{rule.match_owner}' on owner '{owner}'", owner == rule.match_owner))
     if rule.match_filename_regex is not None:
-        checks.append(_search(rule.match_filename_regex, doc.filename or ""))
+        pattern = rule.match_filename_regex
+        checks.append((f"match_filename_regex '{pattern}' on '{doc.filename}'", _search(pattern, doc.filename or "")))
     if rule.match_correspondent is not None:
         corr = ctx.correspondent_names.get(doc.correspondent) if doc.correspondent is not None else None
-        checks.append(corr == rule.match_correspondent)
+        checks.append(
+            (f"match_correspondent '{rule.match_correspondent}' on '{corr}'", corr == rule.match_correspondent)
+        )
     if rule.match_field is not None:
-        checks.append(all(_search(rx, doc.fields.get(name)) for name, rx in rule.match_field.items()))
+        for name, rx in rule.match_field.items():
+            checks.append(
+                (f"match_field '{name}' '{rx}' on '{doc.fields.get(name)}'", _search(rx, doc.fields.get(name)))
+            )
     if rule.match_mail_from is not None:
-        checks.append(_search(rule.match_mail_from, doc.fields.get(ctx.mail_from_field)))
+        checks.append(
+            (f"match_mail_from '{rule.match_mail_from}' on '{sender}'", _search(rule.match_mail_from, sender))
+        )
     if rule.match_mail_to is not None:
         to_rx = rule.match_mail_to
-        checks.append(any(_search(to_rx, a) for a in recipients))
+        checks.append((f"match_mail_to '{to_rx}' on {recipients}", any(_search(to_rx, a) for a in recipients)))
     if rule.match_mail_detail is not None:
         detail_rx = rule.match_mail_detail
-        checks.append(any(_search(detail_rx, d) for d in plus_details(recipients, ctx.plus_address)))
+        details = plus_details(recipients, ctx.plus_address)
+        checks.append((f"match_mail_detail '{detail_rx}' on {details}", any(_search(detail_rx, x) for x in details)))
     if rule.match_recipient is not None:
-        checks.append(recipient_matches(rule.match_recipient, recipients))
+        m = rule.match_recipient
+        checks.append(
+            (
+                f"match_recipient address '{m.address}' detail '{WILDCARD if m.detail is None else m.detail}' on {recipients}",
+                recipient_matches(m, recipients),
+            )
+        )
     if rule.match_folder is not None:
-        folder = doc.fields.get(ctx.folder_field)
-        checks.append(folder is not None and _search(rule.match_folder, folder))
-    return bool(checks) and all(checks)
+        ok = folder is not None and _search(rule.match_folder, folder)
+        checks.append((f"match_folder '{rule.match_folder}' on '{folder}'", ok))
+    return checks
 
 
-def _apply_rule(rule: OriginRule, d: Decision, doc: Doc, ctx: Ctx) -> set[int]:
-    """Write the effects of a matching origin rule into the decision.
+def _set_company(
+    d: Decision, ctx: Ctx, rule: str, what: str, fid: int, label: str, doc_value: str | None, always: bool
+) -> None:
+    """Apply one company field effect and trace its outcome.
+
+    Args:
+        d: Decision to extend.
+        ctx: Resolved context.
+        rule: Rule name for notes and trace.
+        what: Effect description, e.g. ``set_company 'ACME'``.
+        fid: Company field id.
+        label: Company label to set.
+        doc_value: Option id the document has now.
+        always: ``set`` (overwrite); otherwise ``set_ifempty``.
+    """
+    labels = ctx.option_label.get(fid, {})
+    opt = ctx.option_id.get(fid, {}).get(label)
+    current = d.set_fields.get(fid, doc_value)
+    if opt is None:
+        d.notes.append(f"{rule}: option '{label}' unknown")
+        d.step(rule, "effect", what, "option unknown")
+    elif not always and current is not None:
+        d.step(rule, "effect", what, f"kept '{labels.get(current, current)}' (not empty)")
+    elif current == opt:
+        d.step(rule, "effect", what, "unchanged")
+    else:
+        result = "set" if current is None else f"overwrote '{labels.get(current, current)}'"
+        if opt == doc_value:
+            d.set_fields.pop(fid, None)
+        else:
+            d.set_fields[fid] = opt
+        d.step(rule, "effect", what, result)
+
+
+def _apply_plus_detail(d: Decision, ctx: Ctx, doc: Doc, rule: str, detail: str, always: bool) -> None:
+    """Resolve a plus detail or folder segment into companies and set them in order.
+
+    Args:
+        d: Decision to extend.
+        ctx: Resolved context.
+        doc: Document.
+        rule: Rule name, ``plus`` or ``folder``.
+        detail: Extension after the ``+`` or first folder segment.
+        always: ``set`` (overwrite); otherwise ``set_ifempty``.
+    """
+    labels, unknown, private = resolve_plus_detail(detail, company_keys(ctx))
+    d.step(rule, "effect", f"resolve '{detail}'", f"{labels}" + (f", unknown {unknown}" if unknown else ""))
+    if unknown:
+        d.notes.append(f"{rule} '{detail}': {', '.join(unknown)} unknown")
+    if private and not labels:
+        d.notes.append(f"{rule} '{detail}': private, no company")
+    verb = "set" if always else "set_ifempty"
+    fields = ((ctx.firma_field_id, "company", doc.firma), (ctx.firma2_field_id, "company2", doc.firma2))
+    for (fid, name, doc_value), label in zip(fields, labels):
+        _set_company(d, ctx, rule, f"{verb}_{name} '{label}'", fid, label, doc_value, always)
+    if labels:
+        d.notes.append(f"{rule} '{detail}': {' + '.join(labels)}")
+
+
+def _apply_rule(rule: OriginRule, d: Decision, doc: Doc, ctx: Ctx, ifempty_only: bool) -> tuple[set[int], set[int]]:
+    """Write the effects of a matching rule into the decision and trace them.
 
     Args:
         rule: Matching rule.
         d: Decision to extend.
         doc: Document.
         ctx: Resolved context.
+        ifempty_only: Treat every ``set_*`` like ``set_ifempty_*`` (sweep with ``rules_mode = "set_ifempty"``).
 
     Returns:
-        Ids of the extra tags of the rule.
+        Ids of the extra tags and of the extra view groups of the rule.
     """
-    for label, fid, cur in (
-        (rule.set_company, ctx.firma_field_id, doc.firma),
-        (rule.set_company2, ctx.firma2_field_id, doc.firma2),
+    src = f"rule '{rule.name}'"
+    for always, ifempty, fid, doc_value, name in (
+        (rule.set_company, rule.set_ifempty_company, ctx.firma_field_id, doc.firma, "company"),
+        (rule.set_company2, rule.set_ifempty_company2, ctx.firma2_field_id, doc.firma2, "company2"),
     ):
-        if not label:
+        label = always if always is not None else ifempty
+        if label is None:
             continue
-        opt = ctx.option_id.get(fid, {}).get(label)
-        if opt is None:
-            d.notes.append(f"rule '{rule.name}': option '{label}' unknown")
-        elif cur is None:
-            d.set_fields[fid] = opt
-    if rule.set_owner is not None:
-        uid = ctx.user_ids.get(rule.set_owner)
+        overwrite = always is not None and not ifempty_only
+        what = f"{'set' if always is not None else 'set_ifempty'}_{name} '{label}'"
+        _set_company(
+            d,
+            ctx,
+            src,
+            what + (" (sweep: as set_ifempty)" if always and ifempty_only else ""),
+            fid,
+            label,
+            doc_value,
+            overwrite,
+        )
+    owner = rule.set_owner if rule.set_owner is not None else rule.set_ifempty_owner
+    if owner is not None:
+        what = f"{'set_owner' if rule.set_owner is not None else 'set_ifempty_owner'} '{owner}'"
+        uid = ctx.user_ids.get(owner)
+        current = d.set_owner if d.set_owner is not None else doc.owner
+        current_name = ctx.user_names.get(current, str(current)) if current is not None else None
         if uid is None:
-            d.notes.append(f"rule '{rule.name}': user '{rule.set_owner}' unknown")
-        elif doc.owner != uid and (doc.owner is None or not rule.owner_only_if_unowned):
-            d.set_owner = uid
-    tag_ids = ctx.tag_ids
-    extra: set[int] = set()
-    for name in rule.add_tags:
-        if name in tag_ids:
-            extra.add(tag_ids[name])
+            d.notes.append(f"{src}: user '{owner}' unknown")
+            d.step(src, "effect", what, "user unknown")
+        elif not (rule.set_owner is not None and not ifempty_only) and current is not None:
+            d.step(src, "effect", what, f"kept '{current_name}' (not empty)")
+        elif current == uid:
+            d.step(src, "effect", what, "unchanged")
         else:
-            d.notes.append(f"rule '{rule.name}': tag '{name}' unknown")
-    d.notes.append(f"rule '{rule.name}'")
-    if rule.resolve_plus:
+            d.set_owner = None if uid == doc.owner else uid
+            d.step(src, "effect", what, "set" if current is None else f"overwrote '{current_name}'")
+    if rule.set_from_plus or rule.set_ifempty_from_plus:
         recipients = split_addresses(doc.fields.get(ctx.mail_to_field))
         if rule.match_recipient is not None:
             details = [x for x in matched_details(rule.match_recipient, recipients) if x]
         else:
             details = plus_details(recipients, ctx.plus_address)
-        firma = d.set_fields.get(ctx.firma_field_id, doc.firma)
-        if details and firma is None:
-            _apply_plus_detail(d, details[0], ctx, d.set_fields.get(ctx.firma2_field_id, doc.firma2))
-    return extra
+        if details:
+            _apply_plus_detail(d, ctx, doc, src, details[0], rule.set_from_plus and not ifempty_only)
+        else:
+            d.notes.append(f"{src}: no plus extension")
+            d.step(
+                src, "effect", "set_from_plus" if rule.set_from_plus else "set_ifempty_from_plus", "no plus extension"
+            )
+    tag_ids = ctx.tag_ids
+    tags: set[int] = set()
+    for name in rule.add_tags:
+        if name in tag_ids:
+            tags.add(tag_ids[name])
+            d.step(src, "effect", f"add_tags '{name}'", "added" if tag_ids[name] not in doc.tags else "already set")
+        else:
+            d.notes.append(f"{src}: tag '{name}' unknown")
+            d.step(src, "effect", f"add_tags '{name}'", "tag unknown")
+    groups: set[int] = set()
+    for name in rule.add_groups:
+        if name in ctx.group_ids:
+            groups.add(ctx.group_ids[name])
+            gid = ctx.group_ids[name]
+            d.step(src, "effect", f"add_groups '{name}'", "added" if gid not in doc.view_groups else "already set")
+        else:
+            d.notes.append(f"{src}: group '{name}' unknown")
+            d.step(src, "effect", f"add_groups '{name}'", "group unknown")
+    d.notes.append(src)
+    return tags, groups
 
 
 def folder_segment(folder: str | None) -> str | None:
@@ -493,84 +645,82 @@ def folder_segment(folder: str | None) -> str | None:
     return first or None
 
 
-def _apply_plus(d: Decision, doc: Doc, ctx: Ctx, firma2: str | None) -> None:
-    """Apply the general plus rule (fallback after all rules) while the first company field is empty.
+def _apply_fallbacks(d: Decision, doc: Doc, ctx: Ctx, ifempty_only: bool) -> None:
+    """Plus rule (``[mail.plus] mode``) and folder segment rule (``[folder] segment_mode``), in that order.
 
     Args:
         d: Decision to extend.
         doc: Document.
         ctx: Resolved context.
-        firma2: Current option id of the second company field after the origin rules.
+        ifempty_only: Treat ``set`` like ``set_ifempty``.
     """
-    details = plus_details(split_addresses(doc.fields.get(ctx.mail_to_field)), ctx.plus_address)
-    if not details:
-        return
-    if len(details) > 1:
-        d.notes.append(f"plus: several details {details}, using '{details[0]}'")
-    _apply_plus_detail(d, details[0], ctx, firma2)
+    if ctx.plus_mode == "off":
+        d.step("plus", "fallback", "mode off", "skipped")
+    else:
+        details = plus_details(split_addresses(doc.fields.get(ctx.mail_to_field)), ctx.plus_address)
+        d.step(
+            "plus", "fallback", f"mode {ctx.plus_mode}, details {details}", "run" if details else "no plus extension"
+        )
+        if len(details) > 1:
+            d.notes.append(f"plus: several details {details}, using '{details[0]}'")
+        if details:
+            _apply_plus_detail(d, ctx, doc, "plus", details[0], ctx.plus_mode == "set" and not ifempty_only)
+    if ctx.folder_segment_mode == "off":
+        d.step("folder", "fallback", "segment_mode off", "skipped")
+    else:
+        segment = folder_segment(doc.fields.get(ctx.folder_field))
+        d.step(
+            "folder",
+            "fallback",
+            f"segment_mode {ctx.folder_segment_mode}, segment '{segment}'",
+            "run" if segment else "no subfolder",
+        )
+        if segment is not None:
+            always = ctx.folder_segment_mode == "set" and not ifempty_only
+            _apply_plus_detail(d, ctx, doc, "folder", segment, always)
 
 
-def _apply_folder_segment(d: Decision, doc: Doc, ctx: Ctx, firma2: str | None) -> None:
-    """Apply the folder segment rule (fallback after all rules) while the first company field is empty.
+def decide(doc: Doc, ctx: Ctx, apply_origin: bool = False, ifempty_only: bool = False) -> Decision:
+    """Compute the changes for one document (pure, no I/O); :attr:`Decision.trace` records each rule step.
 
-    Args:
-        d: Decision to extend.
-        doc: Document.
-        ctx: Resolved context.
-        firma2: Current option id of the second company field after the origin rules.
-    """
-    segment = folder_segment(doc.fields.get(ctx.folder_field))
-    if segment is not None:
-        _apply_plus_detail(d, segment, ctx, firma2, kind="folder")
-
-
-def _apply_plus_detail(d: Decision, detail: str, ctx: Ctx, firma2: str | None, kind: str = "plus") -> None:
-    """Resolve a plus detail or folder segment: first company -> first field, second -> second field (only when empty).
-
-    Args:
-        d: Decision to extend.
-        detail: Extension after the ``+`` or first folder segment.
-        ctx: Resolved context.
-        firma2: Current option id of the second company field.
-        kind: Prefix of the notes (``plus``, ``folder``).
-    """
-    labels, unknown, private = resolve_plus_detail(detail, company_keys(ctx))
-    if unknown:
-        d.notes.append(f"{kind} '{detail}': {', '.join(unknown)} unknown")
-    if private and not labels:
-        d.notes.append(f"{kind} '{detail}': private, no company")
-    for fid, label in zip((ctx.firma_field_id, ctx.firma2_field_id), labels):
-        opt = ctx.option_id.get(fid, {}).get(label)
-        if opt is None:
-            d.notes.append(f"{kind} '{detail}': option '{label}' unknown")
-        elif fid == ctx.firma_field_id or firma2 is None:
-            d.set_fields[fid] = opt
-    if labels:
-        d.notes.append(f"{kind} '{detail}': {' + '.join(labels)}")
-
-
-def decide(doc: Doc, ctx: Ctx, apply_origin: bool = False) -> Decision:
-    """Compute the changes for one document (pure, no I/O).
+    Rules run top-down; a matching rule with ``end_rules = true`` ends the chain, including the plus
+    and folder segment fallbacks at its end.
 
     Args:
         doc: Document.
         ctx: Resolved context.
-        apply_origin: Apply mail routes, origin rules and the plus rule (new documents only).
+        apply_origin: Apply mail routes, origin rules and the fallbacks (new documents only).
+        ifempty_only: Treat every ``set`` like ``set_ifempty`` (sweep catch-up).
 
     Returns:
         The decision; :attr:`Decision.noop` when nothing differs.
     """
     d = Decision(doc.id)
     extra_tags: set[int] = set()
+    extra_groups: set[int] = set()
     if apply_origin:
+        ended = False
         for rule in ctx.origin_rules:
-            if _rule_matches(rule, doc, ctx):
-                extra_tags = _apply_rule(rule, d, doc, ctx)
+            src = f"rule '{rule.name}'"
+            checks = _rule_checks(rule, doc, ctx)
+            for what, ok in checks:
+                d.step(src, "condition", what, "true" if ok else "false")
+            if not checks or not all(ok for _what, ok in checks):
+                d.step(src, "match", "", "no conditions" if not checks else "no match")
+                continue
+            d.step(src, "match", "", "match")
+            tags, groups = _apply_rule(rule, d, doc, ctx, ifempty_only)
+            extra_tags |= tags
+            extra_groups |= groups
+            d.step(src, "end_rules", str(rule.end_rules).lower(), "stop" if rule.end_rules else "continue")
+            if rule.end_rules:
+                ended = True
                 break
-        if ctx.plus_enabled and d.set_fields.get(ctx.firma_field_id, doc.firma) is None:
-            _apply_plus(d, doc, ctx, d.set_fields.get(ctx.firma2_field_id, doc.firma2))
-        if ctx.folder_segment_enabled and d.set_fields.get(ctx.firma_field_id, doc.firma) is None:
-            _apply_folder_segment(d, doc, ctx, d.set_fields.get(ctx.firma2_field_id, doc.firma2))
+        if ended:
+            d.step("plus", "fallback", "", "skipped: chain ended")
+            d.step("folder", "fallback", "", "skipped: chain ended")
+        else:
+            _apply_fallbacks(d, doc, ctx, ifempty_only)
     firma = d.set_fields.get(ctx.firma_field_id, doc.firma)
     firma2 = d.set_fields.get(ctx.firma2_field_id, doc.firma2)
 
@@ -590,13 +740,27 @@ def decide(doc: Doc, ctx: Ctx, apply_origin: bool = False) -> Decision:
         d.remove_tags.add(ctx.private_tag_id)
 
     want_groups = {c.group_id for c in comps if c.group_id is not None}
+    new = set(doc.view_groups)
     if has_firma or ctx.strip_groups_without_firma:
-        new = (doc.view_groups - ctx.company_group_ids) | want_groups
-        if new != doc.view_groups:
-            d.view_groups = new
-            d.add_groups = new - doc.view_groups
-            d.remove_groups = doc.view_groups - new
+        new = (new - ctx.company_group_ids) | want_groups
+    new |= extra_groups
+    if new != doc.view_groups:
+        d.view_groups = new
+        d.add_groups = new - doc.view_groups
+        d.remove_groups = doc.view_groups - new
     return d
+
+
+def format_trace(trace: list[TraceStep]) -> list[str]:
+    """Render a trace as log lines.
+
+    Args:
+        trace: Steps of :attr:`Decision.trace`.
+
+    Returns:
+        One line per step: ``<rule> | <step> <what> -> <result>``.
+    """
+    return [f"{t.rule} | {t.step}{' ' + t.what if t.what else ''} -> {t.result}" for t in trace]
 
 
 def fmt_decision(d: Decision, ctx: Ctx) -> str:
@@ -723,10 +887,10 @@ def resolve(api: Api, cfg: HookConfig) -> Ctx:
         field_ids={name: f.id for name, f in fields.items()},
         mail_from_field=cfg.mail.fields.sender,
         mail_to_field=cfg.mail.fields.recipients,
-        plus_enabled=cfg.mail.plus.enabled,
+        plus_mode=cfg.mail.plus.mode,
         plus_address=cfg.mail.plus.address or None,
         folder_field=cfg.folder.field,
-        folder_segment_enabled=cfg.folder.segment_rule,
+        folder_segment_mode=cfg.folder.segment_mode,
         origin_rules=rules,
         strip_groups_without_firma=cfg.behavior.strip_groups_without_company,
     )
@@ -735,6 +899,7 @@ def resolve(api: Api, cfg: HookConfig) -> Ctx:
     tags = {t.name: t.id for t in api.get_all("tags/", NamedObject)}
     ctx.tag_names = {v: k for k, v in tags.items()}
     groups = {g.name: g.id for g in api.get_all("groups/", NamedObject)}
+    ctx.group_ids = groups
     for c in cfg.companies:
         comp = Company(c.label, c.group, c.tag, groups.get(c.group), tags.get(c.tag))
         if not comp.active:
@@ -746,7 +911,7 @@ def resolve(api: Api, cfg: HookConfig) -> Ctx:
             logger.warning(f"company '{comp.label}' is no option of field '{fn}'")
         ctx.companies[comp.label] = comp
     ctx.private_tag_id = tags.get(cfg.tags.private)
-    if any(r.match_owner is not None or r.set_owner is not None for r in rules):
+    if any(r.match_owner is not None or r.set_owner is not None or r.set_ifempty_owner is not None for r in rules):
         users = list(api.get_all("users/", UserObject))
         ctx.user_names = {u.id: u.username for u in users}
         ctx.user_ids = {u.username: u.id for u in users}
@@ -803,6 +968,32 @@ class SweepStats:
         return {"docs": self.docs, "changed": self.changed, "errors": self.errors, **self.hits}
 
 
+@dataclass(frozen=True)
+class DecisionEvent:
+    """A decision after it was applied (or logged in dry-run mode), for ``on_decision`` plugins.
+
+    Attributes:
+        source: ``added``, ``updated``, ``mail``, ``folder`` or ``sweep``.
+        doc_id: Document id.
+        document: Document as read before the decision.
+        decision: The decision including :attr:`Decision.trace`.
+        rules_applied: Rules and fallbacks were evaluated (``False`` for ``updated`` and old documents in the sweep).
+        dry_run: The hook runs in dry-run mode.
+        api: Paperless client with the hook's token.
+    """
+
+    source: str
+    doc_id: int
+    document: DocumentObject
+    decision: Decision
+    rules_applied: bool
+    dry_run: bool
+    api: Api
+
+
+type DecisionListener = Callable[[DecisionEvent], object]
+
+
 class Hook:
     """Applies decisions to Paperless; one lock serializes webhooks, mail uploads and sweep writes.
 
@@ -819,6 +1010,23 @@ class Hook:
         self.lock = threading.Lock()
         self.ctx: Ctx | None = None
         self.ctx_time = 0.0
+        self.decision_listener: DecisionListener | None = None
+
+    def notify(self, source: str, raw: DocumentObject, d: Decision, rules_applied: bool) -> None:
+        """Pass a decision to the listener when rules ran or something changed; errors are only logged.
+
+        Args:
+            source: Trigger.
+            raw: Document as read before the decision.
+            d: Applied decision.
+            rules_applied: Rules were evaluated.
+        """
+        if self.decision_listener is None or not (rules_applied or not d.noop):
+            return
+        try:
+            self.decision_listener(DecisionEvent(source, d.doc_id, raw, d, rules_applied, self.dry_run, self.api))
+        except Exception as e:
+            logger.error(f"doc={d.doc_id} source={source} decision listener failed: {type(e).__name__}: {e}")
 
     def get_ctx(self, force: bool = False) -> Ctx:
         """Return the cached context, resolving it again after the TTL.
@@ -908,16 +1116,19 @@ class Hook:
         """
         with self.lock:
             ctx = self.get_ctx()
-            d = decide(normalize(self.fetch(doc_id), ctx), ctx, apply_origin=origin)
+            raw = self.fetch(doc_id)
+            d = decide(normalize(raw, ctx), ctx, apply_origin=origin)
             self.apply(d, ctx, source)
-            return d
+        self.notify(source, raw, d, origin)
+        return d
 
-    def sweep(self, since: datetime | None, origin_window: timedelta = timedelta(hours=24)) -> SweepStats:
+    def sweep(self, since: datetime | None) -> SweepStats:
         """Check all documents, or those modified after ``since``.
+
+        Documents added within ``[sweep] rules_window_hours`` also get the rules, as ``[sweep] rules_mode`` says.
 
         Args:
             since: Lower bound for ``modified``; ``None`` for a full sweep.
-            origin_window: Documents added within this window get origin rules.
 
         Returns:
             Counters.
@@ -929,17 +1140,19 @@ class Hook:
         if since is not None:
             params["modified__gt"] = since.isoformat()
         now = datetime.now(timezone.utc)
+        mode = self.cfg.sweep.rules_mode
+        window = timedelta(hours=self.cfg.sweep.rules_window_hours)
         for raw in self.api.get_all("documents/", DocumentObject, params):
             stats.docs += 1
             try:
                 doc = normalize(raw, ctx)
-                origin = bool(doc.added and now - doc.added <= origin_window)
-                d = decide(doc, ctx, apply_origin=origin)
-                if d.noop:
-                    continue
-                stats.count(d)
-                with self.lock:  # lock per document only, otherwise webhooks wait for minutes
-                    self.apply(d, ctx, "sweep")
+                origin = mode != "off" and bool(doc.added and now - doc.added <= window)
+                d = decide(doc, ctx, apply_origin=origin, ifempty_only=mode == "set_ifempty")
+                if not d.noop:
+                    stats.count(d)
+                    with self.lock:  # lock per document only, otherwise webhooks wait for minutes
+                        self.apply(d, ctx, "sweep")
+                self.notify("sweep", raw, d, origin)
             except Exception as e:
                 stats.errors += 1
                 logger.error(f"doc={raw.id} sweep error: {e}")

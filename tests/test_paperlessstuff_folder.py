@@ -7,7 +7,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from somestuff.paperlessstuff.api import Api, PaperlessError, TaskObject
-from somestuff.paperlessstuff.config import FolderConfig, HookConfig, OriginRule
+from somestuff.paperlessstuff.config import FolderConfig, HookConfig, OriginRule, SetMode
 from somestuff.paperlessstuff.folder.intake import FolderIntake
 from somestuff.paperlessstuff.folder.scan import (
     FileState,
@@ -215,8 +215,8 @@ COMPANIES = {"ACME": "ACME", "Globex": "Globex"}
 OPT = {"ACME": "oX", "Globex": "oS"}
 
 
-def make_ctx(rules: list[OriginRule] | None = None, segment: bool = True) -> Ctx:
-    ctx = Ctx(firma_field_id=F1, firma2_field_id=F2, folder_segment_enabled=segment)
+def make_ctx(rules: list[OriginRule] | None = None, segment: SetMode = "set_ifempty") -> Ctx:
+    ctx = Ctx(firma_field_id=F1, firma2_field_id=F2, folder_segment_mode=segment)
     for fid in (F1, F2):
         ctx.option_id[fid] = dict(OPT)
         ctx.option_label[fid] = {v: k for k, v in OPT.items()}
@@ -266,8 +266,13 @@ def test_segment_rule_privat_is_logged() -> None:
 
 
 def test_segment_rule_off_and_firma_set() -> None:
-    assert decide(folder_doc("acme"), make_ctx(segment=False), apply_origin=True).set_fields == {}
+    assert decide(folder_doc("acme"), make_ctx(segment="off"), apply_origin=True).set_fields == {}
     assert decide(folder_doc("globex", firma="ACME"), make_ctx(), apply_origin=True).set_fields == {}
+
+
+def test_segment_mode_set_overwrites() -> None:
+    d = decide(folder_doc("globex", firma="ACME"), make_ctx(segment="set"), apply_origin=True)
+    assert d.set_fields == {F1: "oS"}
 
 
 def test_match_folder_rule_wins() -> None:

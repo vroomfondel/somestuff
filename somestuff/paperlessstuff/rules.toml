@@ -15,8 +15,13 @@ private = "Private"   # removed as soon as a company is set
 strip_groups_without_company = true
 
 [sweep]
-interval_seconds = 600   # incremental every 10 minutes
-buffer_seconds   = 120   # overlap on "last run"
+interval_seconds   = 600            # incremental every 10 minutes
+buffer_seconds     = 120            # overlap on "last run"
+# The sweep also runs the rules for documents added within rules_window_hours (catch-up for missed webhooks).
+# set_ifempty: every set_* acts like set_ifempty_*, so manual corrections are not undone every 10 minutes;
+# as_written: rules as configured (set_* overwrites on every sweep); off: no rules in the sweep.
+rules_mode         = "set_ifempty"
+rules_window_hours = 24
 
 # ---------------------------------------------------------------------------------------------
 # Mail intake (only with HOOK_MAIL_INTAKE=1; account from IMAP_HOST/IMAP_USER/IMAP_PASSWORD).
@@ -46,16 +51,25 @@ subject    = "Mail Subject"
 sender     = "Mail Sender"
 recipients = "Mail Recipients"
 
-# General plus rule, last fallback after [[mail.route]] and [[origin]], while the first company field is empty:
+# General plus rule, runs after [[mail.route]] and [[origin]] unless a matching rule ended the chain:
 # paperless+acme.globex@ -> Company ACME, Company 2 Globex; paperless+private@ -> no company (logged).
+# mode: off | set (overwrite both company fields) | set_ifempty (only fill empty company fields)
 [mail.plus]
-enabled = true
+mode    = "set_ifempty"
 address = "paperless@example.com"
 
 # Routes: main recipient (regex on the address without +detail, "*" = any) + address extension
-# (regex, "*" or omitted = any, "" = no extension). Top-down, first match wins, before the [[origin]] rules.
-# Effects: set_company / set_company2 (only when empty), set_owner, add_tags,
-# resolve_plus = true (companies from the extension, like the plus rule).
+# (regex, "*" or omitted = any, "" = no extension). Checked top-down before the [[origin]] rules; a match ends
+# the search unless end_rules = false.
+# Effects: like [[origin]] below (set_* / set_ifempty_*, add_tags, add_groups, end_rules).
+#
+# [[mail.route]]
+# name = "accounting inbox: owner, group, tag"
+# recipient = 'invoices@example\.com'
+# set_owner = "jane"
+# add_groups = ["Accounting"]
+# add_tags = ["Invoice"]
+# end_rules = false                  # apply and keep searching: a later rule still sets the company
 #
 # [[mail.route]]
 # name = "Globex invoices"
@@ -63,7 +77,9 @@ address = "paperless@example.com"
 # detail = '(acme[.-])?globex'
 # set_company = "ACME"
 # set_company2 = "Globex"
+# set_owner = "jane"                 # Paperless username; set_ifempty_owner only if the document has none
 # add_tags = ["Invoice"]
+# add_groups = ["Accounting"]        # view permission for a non-company group
 #
 # [[mail.route]]
 # name = "jane without extension"
@@ -76,7 +92,7 @@ address = "paperless@example.com"
 # name = "rest: plus resolution"
 # recipient = "*"
 # detail = "*"
-# resolve_plus = true
+# set_ifempty_from_plus = true
 
 # ---------------------------------------------------------------------------------------------
 # Folder intake (only with HOOK_FOLDER_INTAKE=1; root from HOOK_INTAKE_DIR, an NFS mount in the pod).
@@ -93,14 +109,18 @@ ignore               = [".*", "*.tmp", "*.part", "~*"]
 task_timeout_seconds = 1800
 tags                 = ["Source: Folder", "paperless-gpt-auto", "paperless-gpt-ocr"]
 field                = "Intake Folder"   # relative subfolder, e.g. "acme/invoices"; empty in the root
-segment_rule         = true          # first segment -> companies: acme/ -> ACME, acme.globex/ -> ACME + Globex, private/ -> none
+segment_mode         = "set_ifempty" # off | set | set_ifempty; first segment -> companies, after all rules:
+                                     # acme/ -> ACME, acme.globex/ -> ACME + Globex, private/ -> none
 # extensions         = [...]         # default like [mail] extensions
 
 # ---------------------------------------------------------------------------------------------
-# Origin rules (only on /added, mail/folder upload, and in the sweep for documents added within the last 24 h).
-# First matching rule wins. All given match_* conditions must hold.
-# Company fields are only set when empty. Owner only with set_owner
-# (default: only if the document has no owner; owner_only_if_unowned = false forces it).
+# Origin rules (on /added, after a mail/folder upload, and in the sweep as [sweep] rules_mode says).
+# Checked top-down; a match ends the search unless end_rules = false (end_rules = true also skips the plus and
+# folder segment fallbacks). All given match_* conditions must hold.
+# Every set_* always sets: it overwrites existing values and values of earlier rules.
+# Every set_ifempty_* only fills a target that is still empty (in the document and after earlier rules).
+# Both variants for the same target in one rule are an error. Tags and groups accumulate.
+# Mail/folder uploads always belong to the API token user, so set_ifempty_owner never applies to them.
 #
 # Conditions: match_tags_any = [..], match_tags_all = [..], match_owner = "user",
 #             match_filename_regex = "..", match_correspondent = "Name",
@@ -109,22 +129,28 @@ segment_rule         = true          # first segment -> companies: acme/ -> ACME
 #             match_mail_detail = "<regex>" (part after the "+" of the plus address),
 #             match_recipient = {address = "<regex>", detail = "<regex>"},
 #             match_folder = "<regex>" (against "Intake Folder")
-# Effects:    set_company, set_company2, set_owner, owner_only_if_unowned, add_tags = [..], resolve_plus
+# Effects:    set_company / set_ifempty_company, set_company2 / set_ifempty_company2,
+#             set_owner / set_ifempty_owner, set_from_plus / set_ifempty_from_plus = true,
+#             add_tags = [..], add_groups = [..] (view permission, never removed by the hook),
+#             end_rules = false (apply and continue with the next rule)
 #
 # Example: mail from a supplier
 # [[origin]]
 # name = "Supplier"
 # match_mail_from = '@supplier\.example>?$'
 # set_company = "ACME"
+# set_owner = "jane"                 # replaces an existing owner
+# add_groups = ["Accounting", "Auditors"]
 #
 # Example: consume subfolder (PAPERLESS_CONSUMER_SUBDIRS_AS_TAGS) "globex" -> tag "globex"
 # [[origin]]
 # name = "Scan folder globex"
 # match_tags_any = ["globex"]
-# set_company = "Globex"
-# set_company2 = "ACME"
+# set_ifempty_company = "Globex"     # keeps a company that is already set
+# set_ifempty_company2 = "ACME"
 #
-# Example: file name
+# Example: file name. Together with the "accounting inbox" route above, a mail to invoices@example.com with
+# INITECH-4711.pdf gets owner jane, group Accounting and tag Invoice from the route and the company from here.
 # [[origin]]
 # name = "Initech invoices"
 # match_filename_regex = "^INITECH[-_]"

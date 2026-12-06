@@ -8,12 +8,13 @@ fails at start instead of being ignored silently.
 import re
 import tomllib
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 CONFIG_FILES = ("companies.toml", "rules.toml")
 WILDCARD = "*"
+type SetMode = Literal["off", "set", "set_ifempty"]
 DEFAULT_EXTENSIONS = (
     "pdf",
     "png",
@@ -102,13 +103,22 @@ class BehaviorConfig(_Strict):
 class SweepConfig(_Strict):
     """Periodic sweep.
 
+    The sweep also applies the rules to documents added within ``rules_window_hours``, to catch up
+    on webhooks Paperless sent too early or not at all. It runs every few minutes, so overwriting
+    there would undo manual corrections; ``rules_mode`` says how it applies them.
+
     Attributes:
         interval_seconds: Pause between two sweeps; ``0`` disables the sweep thread.
         buffer_seconds: Overlap subtracted from the last run for the ``modified`` filter.
+        rules_mode: ``set_ifempty``: every ``set_*`` acts like ``set_ifempty_*``; ``as_written``:
+            rules as configured (``set_*`` overwrites on every sweep); ``off``: no rules in the sweep.
+        rules_window_hours: Documents added within this many hours get the rules in the sweep.
     """
 
     interval_seconds: int = Field(default=600, ge=0)
     buffer_seconds: int = Field(default=120, ge=0)
+    rules_mode: Literal["off", "set_ifempty", "as_written"] = "set_ifempty"
+    rules_window_hours: int = Field(default=24, ge=0)
 
 
 class CompanyConfig(_Strict):
@@ -155,11 +165,77 @@ class RecipientMatch(_Strict):
         return value
 
 
-class OriginRule(_Strict):
-    """Origin rule: conditions on a new document and the companies/owner it sets.
+class RuleEffects(_Strict):
+    """Effects shared by ``[[origin]]`` rules and ``[[mail.route]]`` entries.
+
+    Every ``set_*`` overwrites existing values (also those set by an earlier rule); every
+    ``set_ifempty_*`` only fills a target that is still empty in the document and after the earlier
+    rules. Both variants for the same target in one rule are an error.
+
+    Attributes:
+        set_company: Option label always set in the first company field.
+        set_ifempty_company: Option label set in the first company field only when it is empty.
+        set_company2: Option label always set in the second company field.
+        set_ifempty_company2: Option label set in the second company field only when it is empty.
+        set_owner: Username always set as owner.
+        set_ifempty_owner: Username set as owner only when the document has none (API uploads always
+            have one: the token user).
+        set_from_plus: Always set both company fields from the plus extension of the matched recipient.
+        set_ifempty_from_plus: Like ``set_from_plus``, only for empty company fields.
+        add_tags: Tag names added to the document.
+        add_groups: Group names given view permission (kept on later changes, unlike company groups).
+        end_rules: Stop after this rule when it matches; ``false`` applies it and keeps checking the next rules.
+    """
+
+    set_company: str | None = None
+    set_ifempty_company: str | None = None
+    set_company2: str | None = None
+    set_ifempty_company2: str | None = None
+    set_owner: str | None = None
+    set_ifempty_owner: str | None = None
+    set_from_plus: bool = False
+    set_ifempty_from_plus: bool = False
+    add_tags: list[str] = Field(default_factory=list)
+    add_groups: list[str] = Field(default_factory=list)
+    end_rules: bool = True
+
+    @model_validator(mode="after")
+    def _one_variant_per_target(self) -> Self:
+        """Reject ``set_X`` together with ``set_ifempty_X``.
+
+        Returns:
+            The unchanged model.
+
+        Raises:
+            ValueError: Both variants for one target.
+        """
+        pairs = (
+            ("set_company", self.set_company, self.set_ifempty_company),
+            ("set_company2", self.set_company2, self.set_ifempty_company2),
+            ("set_owner", self.set_owner, self.set_ifempty_owner),
+            ("set_from_plus", self.set_from_plus or None, self.set_ifempty_from_plus or None),
+        )
+        for name, always, ifempty in pairs:
+            if always is not None and ifempty is not None:
+                raise ValueError(f"{name} and {name.replace('set_', 'set_ifempty_', 1)} in one rule")
+        return self
+
+    def effects(self) -> dict[str, str | bool | list[str] | None]:
+        """Effect fields by name.
+
+        Returns:
+            Field name -> value, for building an :class:`OriginRule` from a route.
+        """
+        return {name: getattr(self, name) for name in RuleEffects.model_fields}
+
+
+class OriginRule(RuleEffects):
+    """Origin rule: conditions on a new document and the effects applied when they hold.
 
     A rule matches when it has at least one condition and all of its conditions hold. Regular
-    expressions are searched case-insensitively.
+    expressions are searched case-insensitively. Rules are checked top-down; a match ends the search
+    unless ``end_rules = false``. With several applied rules, a later ``set_*`` overwrites an earlier
+    one, ``set_ifempty_*`` only fills what is still empty; tags and groups accumulate.
 
     Attributes:
         name: Name used in log lines.
@@ -174,12 +250,8 @@ class OriginRule(_Strict):
         match_mail_detail: Regex matched against every plus detail of the plus address.
         match_recipient: Recipient base address and extension that must occur on one address.
         match_folder: Regex on the intake subfolder field (``acme/invoices``; empty for the root).
-        set_company: Option label set in "Company" when empty.
-        set_company2: Option label set in "Company 2" when empty.
-        set_owner: Username set as owner.
-        owner_only_if_unowned: Set the owner only when the document has none.
-        add_tags: Tag names added to the document.
-        resolve_plus: Resolve companies from the extension of the matched recipient (plus rule).
+
+    Effects: see :class:`RuleEffects`.
     """
 
     name: str = "?"
@@ -194,12 +266,6 @@ class OriginRule(_Strict):
     match_mail_detail: str | None = None
     match_recipient: RecipientMatch | None = None
     match_folder: str | None = None
-    set_company: str | None = Field(default=None, validation_alias=AliasChoices("set_company", "set_firma"))
-    set_company2: str | None = Field(default=None, validation_alias=AliasChoices("set_company2", "set_firma2"))
-    set_owner: str | None = None
-    owner_only_if_unowned: bool = True
-    add_tags: list[str] = Field(default_factory=list)
-    resolve_plus: bool = False
 
     @field_validator("match_filename_regex", "match_mail_from", "match_mail_to", "match_mail_detail", "match_folder")
     @classmethod
@@ -249,19 +315,22 @@ class MailFieldsConfig(_Strict):
 class PlusConfig(_Strict):
     """General plus rule: ``<local>+<detail>@<domain>`` resolves companies from the detail.
 
+    Runs after all routes and origin rules.
+
     Attributes:
-        enabled: Apply the plus rule as last origin rule.
+        mode: ``off``; ``set``: overwrite both company fields; ``set_ifempty``: only fill empty ones.
         address: Plain target address; only plus details of this address count. Empty means any.
     """
 
-    enabled: bool = False
+    mode: SetMode = "off"
     address: str | None = None
 
 
-class MailRoute(_Strict):
+class MailRoute(RuleEffects):
     """Mapping for mails: recipient + address extension -> companies, owner, tags.
 
-    Routes are checked top-down before ``[[origin]]``; the first match wins. ``*`` is a wildcard.
+    Routes are checked top-down before ``[[origin]]``; a match ends the search unless
+    ``end_rules = false``. ``*`` is a wildcard.
 
     Example::
 
@@ -274,29 +343,19 @@ class MailRoute(_Strict):
         [[mail.route]]
         recipient = "paperless@example\\.com"
         detail = "*"
-        resolve_plus = true
+        set_ifempty_from_plus = true
 
     Attributes:
         name: Name used in log lines; defaults to recipient and detail.
         recipient: Regex on the base address without ``+detail`` (whole value, case-insensitive).
         detail: Regex on the extension; ``None`` accepts any extension and none, ``""`` requires none.
-        set_company: Option label set in "Company" when empty.
-        set_company2: Option label set in "Company 2" when empty.
-        set_owner: Username set as owner.
-        owner_only_if_unowned: Set the owner only when the document has none.
-        add_tags: Tag names added to the document.
-        resolve_plus: Resolve companies from the extension like the plus rule.
+
+    Effects: see :class:`RuleEffects`.
     """
 
     name: str | None = None
     recipient: str
     detail: str | None = None
-    set_company: str | None = Field(default=None, validation_alias=AliasChoices("set_company", "set_firma"))
-    set_company2: str | None = Field(default=None, validation_alias=AliasChoices("set_company2", "set_firma2"))
-    set_owner: str | None = None
-    owner_only_if_unowned: bool = True
-    add_tags: list[str] = Field(default_factory=list)
-    resolve_plus: bool = False
 
     @field_validator("recipient", "detail")
     @classmethod
@@ -320,16 +379,8 @@ class MailRoute(_Strict):
             The equivalent origin rule.
         """
         name = self.name or f"route {self.recipient}{'' if self.detail is None else ' +' + self.detail}"
-        return OriginRule(
-            name=name,
-            match_recipient=RecipientMatch(address=self.recipient, detail=self.detail),
-            set_company=self.set_company,
-            set_company2=self.set_company2,
-            set_owner=self.set_owner,
-            owner_only_if_unowned=self.owner_only_if_unowned,
-            add_tags=self.add_tags,
-            resolve_plus=self.resolve_plus,
-        )
+        match = RecipientMatch(address=self.recipient, detail=self.detail)
+        return OriginRule.model_validate({"name": name, "match_recipient": match, **self.effects()})
 
 
 class MailConfig(_Strict):
@@ -427,7 +478,8 @@ class FolderConfig(_Strict):
         tags: Tag names assigned to every uploaded document.
         extensions: Consumable file types.
         field: Text custom field that gets the relative subfolder.
-        segment_rule: Resolve companies from the first subfolder segment (like the plus rule).
+        segment_mode: Companies from the first subfolder segment (like the plus rule), after all rules:
+            ``off``, ``set`` (overwrite) or ``set_ifempty`` (only empty company fields).
     """
 
     interval_seconds: int = Field(default=30, ge=5)
@@ -440,7 +492,7 @@ class FolderConfig(_Strict):
     tags: list[str] = Field(default_factory=lambda: ["Source: Folder", "paperless-gpt-auto", "paperless-gpt-ocr"])
     extensions: list[str] = Field(default_factory=lambda: list(DEFAULT_EXTENSIONS))
     field: str = "Intake Folder"
-    segment_rule: bool = True
+    segment_mode: SetMode = "off"
 
     @field_validator("done_dir", "error_dir", "rejected_dir")
     @classmethod

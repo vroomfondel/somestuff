@@ -17,7 +17,12 @@ TAGS = {
 }
 GROUPS = {"ACME": 101, "UMBRELLA-CORP": 102, "hooli": 103}
 NON_COMPANY_GROUP = 900
-RULE = {"name": "kg", "match_tags_any": ["Eingang: jd@example.com"], "set_firma": "ACME", "set_owner": "jd@example.com"}
+RULE = {
+    "name": "kg",
+    "match_tags_any": ["Eingang: jd@example.com"],
+    "set_ifempty_company": "ACME",
+    "set_ifempty_owner": "jd@example.com",
+}
 
 
 def make_ctx(**kw: Any) -> Ctx:
@@ -149,23 +154,51 @@ def test_owner_nicht_ueberschrieben_standard() -> None:
 
 
 def test_owner_erzwungen() -> None:
-    ctx = make_ctx(origin_rules=[{**RULE, "owner_only_if_unowned": False}])
+    forced = {k: v for k, v in RULE.items() if k != "set_ifempty_owner"}
+    ctx = make_ctx(origin_rules=[{**forced, "set_owner": "jd@example.com"}])
     assert decide(doc(tags={20}, owner=2), ctx, apply_origin=True).set_owner == 7
 
 
+def test_regel_gruppe_ohne_firma() -> None:
+    ctx = make_ctx(
+        origin_rules=[{"name": "team", "match_tags_any": ["Eingang: jd@example.com"], "add_groups": ["Team"]}]
+    )
+    ctx.group_ids = {"Team": 905}
+    d = decide(doc(tags={20}, groups={101}), ctx, apply_origin=True)
+    assert d.view_groups == {101, 905}
+    assert (d.add_groups, d.remove_groups) == ({905}, set())
+
+
+def test_regel_gruppe_mit_firma() -> None:
+    ctx = make_ctx(origin_rules=[{**RULE, "add_groups": ["Team"]}])
+    ctx.group_ids = {"Team": 905}
+    d = decide(doc(tags={20}, groups={102}), ctx, apply_origin=True)
+    assert d.view_groups == {101, 905}
+
+
+def test_regelgruppe_bleibt_bei_spaeteren_aenderungen() -> None:
+    assert decide(doc(tags={1}, firma="ACME", groups={101, 905}), make_ctx()).noop
+
+
+def test_regel_gruppe_unbekannt() -> None:
+    ctx = make_ctx(origin_rules=[{**RULE, "add_groups": ["fehlt"]}])
+    d = decide(doc(tags={20}), ctx, apply_origin=True)
+    assert any("group 'fehlt' unknown" in n for n in d.notes)
+
+
 def test_regel_ohne_bedingung_trifft_nie() -> None:
-    ctx = make_ctx(origin_rules=[{"name": "leer", "set_firma": "ACME"}])
+    ctx = make_ctx(origin_rules=[{"name": "leer", "set_company": "ACME"}])
     assert decide(doc(), ctx, apply_origin=True).set_fields == {}
 
 
 @pytest.mark.parametrize("filename,expected", [("UMB-001.pdf", {F1: "oK"}), ("rechnung.pdf", {})])
 def test_dateiname_regex(filename: str, expected: dict[int, str]) -> None:
-    ctx = make_ctx(origin_rules=[{"match_filename_regex": "^umb", "set_firma": "UMBRELLA-CORP"}])
+    ctx = make_ctx(origin_rules=[{"match_filename_regex": "^umb", "set_company": "UMBRELLA-CORP"}])
     assert decide(doc(filename=filename), ctx, apply_origin=True).set_fields == expected
 
 
 def test_unbekannte_option_wird_notiert() -> None:
-    ctx = make_ctx(origin_rules=[{"name": "x", "match_tags_any": ["Rechnung"], "set_firma": "GIBTSNICHT"}])
+    ctx = make_ctx(origin_rules=[{"name": "x", "match_tags_any": ["Rechnung"], "set_company": "GIBTSNICHT"}])
     d = decide(doc(tags={12}), ctx, apply_origin=True)
     assert d.set_fields == {}
     assert any("GIBTSNICHT" in n for n in d.notes)

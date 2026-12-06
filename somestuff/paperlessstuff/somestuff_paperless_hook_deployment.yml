@@ -9,7 +9,8 @@
 #       select fields "Company", "Company 2" with one option per company,
 #       text fields "Mail Subject", "Mail Sender", "Mail Recipients", "Intake Folder",
 #       tags "Private", "Source: Mail", "Source: Folder", "paperless-gpt-auto", "paperless-gpt-ocr",
-#       one group and one tag per company (companies.toml)
+#       one group and one tag per company (companies.toml), the groups and users named in
+#       add_groups / set_owner below ("Accounting", "Auditors", "jane")
 #   - an API token of a Paperless user that may edit all documents
 #   - two workflows with a webhook action, JSON body {"doc_id": "{{ doc_id }}"} and header X-Hook-Token:
 #       trigger "Document Added"   -> http://paperless-hook.paperless.svc.cluster.local:8080/added
@@ -57,8 +58,10 @@ data:
     strip_groups_without_company = true
 
     [sweep]
-    interval_seconds = 600
-    buffer_seconds   = 120
+    interval_seconds   = 600
+    buffer_seconds     = 120
+    rules_mode         = "set_ifempty"  # rules in the sweep: set_* acts like set_ifempty_*, keeps manual edits
+    rules_window_hours = 24
 
     [mail]
     security     = "starttls"           # IMAP_SECURITY overrides; port defaults to 143 here
@@ -77,20 +80,38 @@ data:
     recipients = "Mail Recipients"
 
     [mail.plus]
-    enabled = true
+    mode    = "set_ifempty"             # off | set | set_ifempty; runs after the rules unless one ended the chain
     address = "paperless@example.com"   # paperless+acme.globex@example.com -> ACME + Globex
 
+    # Routes and origin rules run top-down, a match ends the chain unless end_rules = false.
+    # set_* always sets (overwrites), set_ifempty_* only fills empty targets.
+    # This route decides who owns and sees the invoice, then hands over so a later rule sets the company.
     [[mail.route]]
-    name = "invoices from the accounting address"
+    name = "accounting inbox: owner, group, tag"
     recipient = 'invoices@example\.com'
-    set_company = "ACME"
+    set_owner = "jane"                  # Paperless username; replaces the API token user as owner
     add_tags = ["Invoice"]
+    add_groups = ["Accounting"]         # view permission for a non-company group, never removed by the hook
+    end_rules = false                   # apply and keep searching
+
+    [[origin]]
+    name = "ACME invoices by file name"
+    match_filename_regex = "^ACME[-_]"  # invoices@ + ACME-4711.pdf -> jane, Accounting, Invoice, ACME
+    set_ifempty_company = "ACME"        # keeps a company that was already set
+
+    [[origin]]
+    name = "statements from the bank"
+    match_mail_from = '@bank\.example>?$'
+    set_company = "Globex Corp"         # always, overwrites
+    set_owner = "jane"
+    add_groups = ["Accounting", "Auditors"]
 
     [folder]
     interval_seconds = 30
     retention_days   = 30
     tags  = ["Source: Folder", "paperless-gpt-auto", "paperless-gpt-ocr"]
     field = "Intake Folder"             # acme/invoices/scan.pdf -> "acme/invoices" -> company ACME
+    segment_mode = "set_ifempty"        # off | set | set_ifempty; first subfolder segment -> companies
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -108,6 +129,73 @@ data:
 
     def on_added(event: DocumentEvent) -> None:
         logger.info(f"new document {event.doc_id}: {event.document.title} ({'; '.join(event.decision.notes)})")
+  # Copy of examples/plugins/rule_trace.py: logs every rule evaluation step by step (on_decision).
+  rule_trace.py: |
+    """paperless-hook plugin: log every rule evaluation step by step.
+
+    Copy into ``HOOK_PLUGIN_DIR``. One block per decision in which rules were evaluated: each rule with
+    its conditions and their compared values, match, each effect (set, overwrote, kept, unchanged,
+    unknown), ``end_rules`` and the plus/folder fallbacks. Decisions without evaluated rules (``updated``,
+    documents outside the sweep's rules window) are not logged.
+
+    Sources: every decision carries ``event.source``, the place where the hook made it:
+
+        added    Paperless webhook "Document Added" (``POST /added``), for every new document, whatever
+                 its way into Paperless (mail, folder, scan, web upload, API).
+        updated  Paperless webhook "Document Updated" (``POST /updated``). Rules do not run here, so this
+                 plugin never logs it.
+        mail     Mail intake, right after the upload of an attachment, as soon as the consume task
+                 reported the new document id.
+        folder   Folder intake, right after the upload of a file from the intake directory.
+        sweep    Periodic sweep, for documents added within ``[sweep] rules_window_hours``: the full
+                 sweep at startup reads every document, the incremental sweeps (every
+                 ``[sweep] interval_seconds``) only those modified since the last run. With
+                 ``rules_mode = "set_ifempty"`` every ``set_*`` acts like ``set_ifempty_*`` there.
+
+    One document usually passes the rules several times: a mail attachment first as ``mail``, moments
+    later again as ``added`` (the webhook Paperless sends for the same document), then as ``sweep`` in
+    the next incremental sweep (the hook's own write modified the document) and again after every later
+    change within the rules window, plus once in the full sweep after a restart. The later passes mostly
+    end in ``unchanged`` / ``kept``, but each one writes its own trace block. ``RULE_TRACE_SOURCES`` keeps
+    the log to the passes that matter:
+
+        RULE_TRACE_SOURCES=mail,folder   only the first, deciding pass of the hook's own uploads
+        RULE_TRACE_SOURCES=added         every new document once, including scans and web uploads
+        RULE_TRACE_SOURCES=sweep         only what the sweep catches up on or repeats after changes
+        (unset or empty)                 every pass of every source
+
+    Environment:
+        RULE_TRACE_SOURCES: Comma separated sources to log (``added``, ``updated``, ``mail``, ``folder``,
+            ``sweep``; spaces around the commas are ignored); unset or empty logs all. Read once when the
+            plugin is loaded: a change takes effect after a restart or after this file is modified (the
+            plugin directory reloads changed files).
+    """
+
+    import os
+
+    from loguru import logger as glogger
+
+    from somestuff.paperlessstuff.hook import DecisionEvent, format_trace
+
+    logger = glogger.bind(classname="rule_trace")
+
+    SOURCES = {s.strip() for s in os.getenv("RULE_TRACE_SOURCES", "").split(",") if s.strip()}
+
+
+    def on_decision(event: DecisionEvent) -> None:
+        """Log the rule trace of one decision.
+
+        Args:
+            event: Decision with its trace.
+        """
+        if not event.rules_applied or not event.decision.trace or (SOURCES and event.source not in SOURCES):
+            return
+        doc = event.document
+        title = doc.title or doc.original_file_name or "-"
+        dry = " (dry-run)" if event.dry_run else ""
+        logger.info(f"doc={event.doc_id} source={event.source}{dry} '{title}': rule trace")
+        for line in format_trace(event.decision.trace):
+            logger.info(f"doc={event.doc_id}   {line}")
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -161,6 +249,8 @@ spec:
               value: /config
             - name: HOOK_PLUGIN_DIR
               value: /plugins
+            # - name: RULE_TRACE_SOURCES       # rule_trace plugin: only these sources (added,updated,mail,folder,sweep)
+            #   value: "mail,folder"
             - name: HOOK_DRY_RUN
               value: "0"                    # "1": log only, IMAP read-only, no uploads/moves
             - name: HOOK_LOG_LEVEL
