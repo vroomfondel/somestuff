@@ -1,0 +1,131 @@
+# paperless-hook rules. The company mapping (label -> group -> tag) lives in companies.toml in the same directory
+# ([[companies]] label/group/tag); both files are merged. Unknown keys are an error.
+
+[fields]
+company  = "Company"     # select field with the first company (old key: firma)
+company2 = "Company 2"   # select field with the second company (old key: firma2)
+
+[tags]
+private = "Private"   # removed as soon as a company is set
+
+[behavior]
+# false: documents WITHOUT a company keep their company groups.
+# true:  company groups are removed there as well (view.groups strictly = groups of the companies).
+# Company TAGS are always cleaned up (stray tags without a company are removed).
+strip_groups_without_company = true
+
+[sweep]
+interval_seconds = 600   # incremental every 10 minutes
+buffer_seconds   = 120   # overlap on "last run"
+
+# ---------------------------------------------------------------------------------------------
+# Mail intake (only with HOOK_MAIL_INTAKE=1; account from IMAP_HOST/IMAP_USER/IMAP_PASSWORD).
+# security/port/idle/delimiter can be overridden via IMAP_SECURITY/IMAP_PORT/IMAP_IDLE/IMAP_DELIMITER.
+[mail]
+security             = "starttls"    # tls | starttls | none
+# port               = 143           # default: 993 for tls, else 143
+idle                 = true          # IMAP IDLE instead of fixed polling
+idle_seconds         = 1500          # full pass at the latest after this (RFC 2177: < 29 min)
+interval_seconds     = 60            # polling without IDLE and pause after errors
+delimiter            = ""            # empty: detected via LIST; folder names below use "/" as separator
+inbox                = "INBOX"
+folder_done          = "Processed"
+folder_no_attachment = "No Attachment"
+folder_error         = "Error"
+folder_rejected      = "Rejected"
+max_age_days         = 30            # only mails of the last 30 days (0 = all)
+task_timeout_seconds = 1800          # wait for the consume task
+allowed_senders      = []            # empty = everybody; else addresses or "@domain"
+tags                 = ["Source: Mail", "paperless-gpt-auto", "paperless-gpt-ocr"]
+extensions           = ["pdf", "png", "jpg", "jpeg", "gif", "tif", "tiff", "webp", "heic", "bmp",
+                        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "odg", "rtf",
+                        "txt", "csv", "eml"]   # eml = forwarded mails attached as message/rfc822 (like Paperless)
+
+[mail.fields]
+subject    = "Mail Subject"
+sender     = "Mail Sender"
+recipients = "Mail Recipients"
+
+# General plus rule, last fallback after [[mail.route]] and [[origin]], while the first company field is empty:
+# paperless+acme.globex@ -> Company ACME, Company 2 Globex; paperless+private@ -> no company (logged).
+[mail.plus]
+enabled = true
+address = "paperless@example.com"
+
+# Routes: main recipient (regex on the address without +detail, "*" = any) + address extension
+# (regex, "*" or omitted = any, "" = no extension). Top-down, first match wins, before the [[origin]] rules.
+# Effects: set_company / set_company2 (only when empty), set_owner, add_tags,
+# resolve_plus = true (companies from the extension, like the plus rule).
+#
+# [[mail.route]]
+# name = "Globex invoices"
+# recipient = 'paperless@example\.com'
+# detail = '(acme[.-])?globex'
+# set_company = "ACME"
+# set_company2 = "Globex"
+# add_tags = ["Invoice"]
+#
+# [[mail.route]]
+# name = "jane without extension"
+# recipient = 'jane@example\.com'
+# detail = ""
+# set_company = "ACME"
+# set_owner = "jane"
+#
+# [[mail.route]]
+# name = "rest: plus resolution"
+# recipient = "*"
+# detail = "*"
+# resolve_plus = true
+
+# ---------------------------------------------------------------------------------------------
+# Folder intake (only with HOOK_FOLDER_INTAKE=1; root from HOOK_INTAKE_DIR, an NFS mount in the pod).
+# Polling (NFS has no inotify); a file is ready when size and mtime are unchanged across two scans.
+# Targets (subfolders are kept): .processed/<date>/<subfolder>/, .error/<subfolder>/, .rejected/<subfolder>/.
+# Directories starting with "." are never read.
+[folder]
+interval_seconds     = 30
+done_dir             = ".processed"
+error_dir            = ".error"
+rejected_dir         = ".rejected"
+retention_days       = 30            # delete date folders in .processed afterwards (0 = never)
+ignore               = [".*", "*.tmp", "*.part", "~*"]
+task_timeout_seconds = 1800
+tags                 = ["Source: Folder", "paperless-gpt-auto", "paperless-gpt-ocr"]
+field                = "Intake Folder"   # relative subfolder, e.g. "acme/invoices"; empty in the root
+segment_rule         = true          # first segment -> companies: acme/ -> ACME, acme.globex/ -> ACME + Globex, private/ -> none
+# extensions         = [...]         # default like [mail] extensions
+
+# ---------------------------------------------------------------------------------------------
+# Origin rules (only on /added, mail/folder upload, and in the sweep for documents added within the last 24 h).
+# First matching rule wins. All given match_* conditions must hold.
+# Company fields are only set when empty. Owner only with set_owner
+# (default: only if the document has no owner; owner_only_if_unowned = false forces it).
+#
+# Conditions: match_tags_any = [..], match_tags_all = [..], match_owner = "user",
+#             match_filename_regex = "..", match_correspondent = "Name",
+#             match_field = {"Mail Sender" = "<regex>"}, match_mail_from = "<regex>",
+#             match_mail_to = "<regex>" (against every recipient address),
+#             match_mail_detail = "<regex>" (part after the "+" of the plus address),
+#             match_recipient = {address = "<regex>", detail = "<regex>"},
+#             match_folder = "<regex>" (against "Intake Folder")
+# Effects:    set_company, set_company2, set_owner, owner_only_if_unowned, add_tags = [..], resolve_plus
+#
+# Example: mail from a supplier
+# [[origin]]
+# name = "Supplier"
+# match_mail_from = '@supplier\.example>?$'
+# set_company = "ACME"
+#
+# Example: consume subfolder (PAPERLESS_CONSUMER_SUBDIRS_AS_TAGS) "globex" -> tag "globex"
+# [[origin]]
+# name = "Scan folder globex"
+# match_tags_any = ["globex"]
+# set_company = "Globex"
+# set_company2 = "ACME"
+#
+# Example: file name
+# [[origin]]
+# name = "Initech invoices"
+# match_filename_regex = "^INITECH[-_]"
+# set_company = "Initech Ltd"
