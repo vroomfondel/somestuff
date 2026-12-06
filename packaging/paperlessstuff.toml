@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "somestuff-paperlessstuff"
+dynamic = ["version"]
+description = "Paperless-ngx webhook service: company custom field -> company tags and view groups, origin rules, IMAP and folder intake, plugins, periodic sweep"
+readme = "README.md"
+requires-python = ">=3.14"
+authors = [{ name = "Henning Thieß", email = "ht@xomox.cc" }]
+license-files = ["LICENSE.md"]
+keywords = ["paperless-ngx", "paperless", "webhook", "document-management", "permissions", "fastapi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: System Administrators",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Office/Business",
+    "License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)",
+    "Operating System :: OS Independent",
+    "Typing :: Typed",
+]
+dependencies = [
+    "loguru>=0.7.3",
+    "typer>=0.27",
+    "pydantic>=2.14",
+    "tabulate>=0.10",
+]
+
+[project.optional-dependencies]
+api = [
+    "fastapi>=0.143",
+    "uvicorn>=0.54",
+]
+jira = [
+    "requests>=2.32",
+]
+
+[project.scripts]
+paperless-hook = "somestuff.paperlessstuff.hook_api:app"
+jira2paperless = "somestuff.paperlessstuff.jira2paperless.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/vroomfondel/somestuff"
+Repository = "https://github.com/vroomfondel/somestuff"
+Issues = "https://github.com/vroomfondel/somestuff/issues"
+
+[tool.hatch.version]
+path = "somestuff/paperlessstuff/__init__.py"
+
+# Build-level selection governs sdist AND wheel; a wheel-only `packages` leaves the sdist unscoped.
+# A target-level `exclude` replaces the build-level list instead of extending it, so each target carries the full set.
+[tool.hatch.build]
+packages = ["somestuff"]
+exclude = ["**/__pycache__", "**/*.pyc", "**/*.local.*", "**/*_deployment.yml", "**/*_cronjob.yml", "**/*.example", "**/*.example.yaml", "**/*.sh"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["**/__pycache__", "**/*.pyc", "**/*.local.*", "**/*_deployment.yml", "**/*_cronjob.yml", "**/*.example", "**/*.example.yaml", "**/*.sh"]
+
+[tool.hatch.build.targets.wheel]
+exclude = ["**/__pycache__", "**/*.pyc", "**/*.local.*", "**/*_deployment.yml", "**/*_cronjob.yml", "**/*.example", "**/*.example.yaml", "**/*.sh", "**/README.md"]
