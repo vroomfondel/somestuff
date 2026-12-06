@@ -1,0 +1,73 @@
+# Copy to ~/.config/paperlessstuff/jira2paperless.toml (or pass --config / set J2P_CONFIG). All values are placeholders.
+
+# Tags that must never coexist with a different company tag, in addition to the tags of all [[company]] entries
+entity_tags_extra = ["Privat"]
+
+[jira]
+base_url = "https://jira.example.com"
+token_file = "~/.config/paperlessstuff/jira.token"
+token_env = "JIRA_TOKEN"
+default_jql = 'project = PRJ AND attachments is not EMPTY ORDER BY key'
+
+[paperless]
+base_url = "https://paperless.example.com"
+url_env = "PAPERLESS_URL"
+token_file = "~/.config/paperlessstuff/paperless.token"
+token_env = "PAPERLESS_TOKEN"
+company_field_id = 4
+jira_url_field_id = 1
+source_tag = "Source: Jira"
+mail_tag = "Source: Mail"
+gpt_tag = "paperless-gpt-auto"
+field_jira_url = "Jira"
+field_attachment_id = "Jira Attachment ID"
+field_period = "Booking Period"
+
+[paths]
+state_db = "~/.local/state/paperlessstuff/jira2paperless/state.db"
+cache_dir = "~/.cache/paperlessstuff/jira2paperless"
+
+# One entry per company. option_id is optional; if set, the run aborts when the select option has another id.
+# title_regex is searched in the lowercased issue title, title_unless vetoes it, content_regex is searched in the OCR text.
+[[company]]
+name = "ACME"
+label = "ACME GmbH"
+tag = "ACME"
+option_id = "optIdAcme0000001"
+title_regex = '\bacme\b|acct-0001'
+content_regex = '\bacme\b'
+
+[[company]]
+name = "Globex"
+label = "Globex"
+tag = "Globex"
+title_regex = 'globex'
+title_unless = '\bto globex'
+content_regex = '\bglobex\b'
+
+# Jira project key -> company
+[[jira_project_company]]
+project = "PRJ"
+company = "Globex"
+
+# Drop a title hit when another one fired too ("ACME: invoice to Globex" is ACME)
+[[title_conflict]]
+drop = "Globex"
+when_with = "ACME"
+unless_startswith = "globex"
+
+# Extra regex fragments (OR-ed with the built-in German statement/depot keywords)
+[doctype]
+statement_task_extra = ["examplebank"]
+statement_file_extra = ["examplebank"]
+statement_prefix_extra = ["examplebank"]
+depot_file_extra = []
+depot_task = []
+
+[review]
+private_pattern = '\bjane\b|\bdoe\b'
+head_chars = 1500
+
+[[review.filename_company]]
+regex = '^acme_invoice_'
+company = "ACME"
