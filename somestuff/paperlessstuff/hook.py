@@ -28,6 +28,7 @@ from somestuff.paperlessstuff.api import (
     BulkEdit,
     CustomFieldObject,
     CustomFieldValue,
+    DocumentId,
     DocumentObject,
     DocumentPatch,
     ModifyCustomFields,
@@ -67,6 +68,7 @@ logger = glogger.bind(classname="hook")
 
 DOC_FIELDS = "id,tags,owner,custom_fields,permissions,added,modified,original_file_name,correspondent"
 CTX_TTL_SECONDS = 300
+VISIBLE_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0)
 PRIVATE_DETAILS = ("private", "privat")
 
 
@@ -1052,6 +1054,27 @@ class Hook:
             The document.
         """
         return self.api.get(f"documents/{doc_id}/", DocumentObject, {"full_perms": "true", "fields": DOC_FIELDS})
+
+    def wait_until_visible(self, doc_id: int) -> None:
+        """Wait until a new document can be read; the "added" webhook may arrive before its commit.
+
+        A 404 is retried after each of ``VISIBLE_RETRY_DELAYS`` seconds, other errors are raised at once.
+
+        Args:
+            doc_id: Document id.
+
+        Raises:
+            PaperlessError: Still 404 after the last pause, or another request error.
+        """
+        for pause in (*VISIBLE_RETRY_DELAYS, None):
+            try:
+                self.api.get(f"documents/{doc_id}/", DocumentId, {"fields": "id"})
+                return
+            except PaperlessError as e:
+                if e.status != 404 or pause is None:
+                    raise
+            logger.debug(f"doc={doc_id} not visible yet, retry in {pause}s")
+            time.sleep(pause)
 
     def apply(self, d: Decision, ctx: Ctx, source: str) -> None:
         """Write a decision (or log it in dry-run mode).

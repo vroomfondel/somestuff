@@ -92,7 +92,9 @@ retries the webhook. In Paperless, create one workflow per trigger (Document Add
 with a webhook action, JSON body `{"doc_id": "{{ doc_id }}"}` and the `X-Hook-Token` header.
 
 The "Document Added" webhook is queued inside the consume transaction and can arrive before the
-document is committed. Both intakes therefore apply the origin rules themselves once the consume task
+document is committed. `/added` therefore retries a 404 after 0.5, 1, 2 and 4 s (debug log only) and
+answers 500 with a warning when the document is still missing. Both intakes also apply the origin rules
+themselves once the consume task
 reports the new document id; the sweep (documents added within 24 h, `modified` > last run) catches
 up on anything missed.
 

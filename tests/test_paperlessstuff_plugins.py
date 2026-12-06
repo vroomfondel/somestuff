@@ -84,6 +84,9 @@ class FakeHook(Hook):
     def __init__(self) -> None:
         super().__init__(Api("http://unused", "t"), {}, dry_run=True)
 
+    def wait_until_visible(self, doc_id: int) -> None:
+        pass
+
     def process_doc(self, doc_id: int, source: str, origin: bool) -> Decision:
         return Decision(doc_id)
 

@@ -34,7 +34,7 @@ from loguru import logger as glogger
 from pydantic import BaseModel, ValidationError
 
 from somestuff.paperlessstuff import __version__, configure_logging, print_banner
-from somestuff.paperlessstuff.api import Api
+from somestuff.paperlessstuff.api import Api, PaperlessError
 from somestuff.paperlessstuff.config import HookConfig, MailConfig, load_config
 from somestuff.paperlessstuff.folder.intake import FolderIntake
 from somestuff.paperlessstuff.hook import Hook, sweep_loop
@@ -218,7 +218,13 @@ def create_app(
             HTTPException: 500 when the hook failed (Paperless retries).
         """
         try:
+            if kind == "added":
+                hook.wait_until_visible(doc_id)
             d = hook.process_doc(doc_id, kind, origin=kind == "added")
+        except PaperlessError as e:
+            log = logger.warning if e.status == 404 else logger.error
+            log(f"doc={doc_id} error: {e}")
+            raise HTTPException(status_code=500, detail=str(e)[:200]) from e
         except Exception as e:
             logger.error(f"doc={doc_id} error: {e}")
             raise HTTPException(status_code=500, detail=str(e)[:200]) from e

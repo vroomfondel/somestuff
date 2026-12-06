@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from somestuff.paperlessstuff.api import PaperlessError
 from somestuff.paperlessstuff.hook import Api, Decision, Hook
 from somestuff.paperlessstuff.hook_api import create_app
 
@@ -15,6 +16,13 @@ class FakeHook(Hook):
         super().__init__(Api("http://unused", "t"), {}, dry_run=True)
         self.calls: list[tuple[int, str, bool]] = []
         self.fail = fail
+        self.visible_checks: list[int] = []
+        self.invisible: PaperlessError | None = None
+
+    def wait_until_visible(self, doc_id: int) -> None:
+        self.visible_checks.append(doc_id)
+        if self.invisible is not None:
+            raise self.invisible
 
     def process_doc(self, doc_id: int, source: str, origin: bool) -> Decision:
         self.calls.append((doc_id, source, origin))
@@ -87,3 +95,15 @@ def test_error_is_5xx_for_paperless_retry() -> None:
 
 def test_unknown_route(client: TestClient) -> None:
     assert _post(client, "/deleted", {"doc_id": 1}).status_code == 404
+
+
+def test_added_waits_until_visible_updated_does_not(client: TestClient, hook: FakeHook) -> None:
+    _post(client, "/added", {"doc_id": 3})
+    _post(client, "/updated", {"doc_id": 4})
+    assert hook.visible_checks == [3]
+
+
+def test_still_invisible_is_5xx_without_processing(client: TestClient, hook: FakeHook) -> None:
+    hook.invisible = PaperlessError("GET documents/3/: HTTP 404 gone", status=404)
+    assert _post(client, "/added", {"doc_id": 3}).status_code == 500
+    assert hook.calls == []

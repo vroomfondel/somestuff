@@ -27,7 +27,21 @@ API_VERSION = 9
 
 
 class PaperlessError(Exception):
-    """A Paperless request failed or answered something unexpected."""
+    """A Paperless request failed or answered something unexpected.
+
+    Attributes:
+        status: HTTP status of the failed request, ``None`` for other failures.
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        """Create the error.
+
+        Args:
+            message: Error text.
+            status: HTTP status of the failed request.
+        """
+        super().__init__(message)
+        self.status = status
 
 
 class _Response(BaseModel):
@@ -354,7 +368,7 @@ class Api:
                     return _decode(content) if content else None
             except urllib.error.HTTPError as e:
                 msg = e.read()[:300].decode("utf-8", "replace")
-                last = PaperlessError(f"{method} {path}: HTTP {e.code} {msg}")
+                last = PaperlessError(f"{method} {path}: HTTP {e.code} {msg}", status=e.code)
                 if e.code < 500:
                     break
             except (urllib.error.URLError, TimeoutError, OSError) as e:
