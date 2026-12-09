@@ -5,11 +5,15 @@ The WebSocket API is needed for everything REST does not expose: entity/device/a
 helpers (``input_*``, ``counter``, ``timer``, ``schedule``), Lovelace dashboards and traces.
 """
 
-import itertools
 import json
+import logging
 import os
 import ssl
+import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 from types import TracebackType
 from typing import Final
@@ -19,6 +23,7 @@ from urllib.parse import urlsplit
 from urllib.parse import urlunsplit
 
 import httpx
+from websockets.exceptions import WebSocketException
 from websockets.sync.client import ClientConnection
 from websockets.sync.client import connect
 
@@ -26,10 +31,16 @@ from somestuff.hassstuff.models import AreaRegistryEntry as AreaRegistryEntry
 from somestuff.hassstuff.models import Context as Context
 from somestuff.hassstuff.models import DeviceRegistryEntry as DeviceRegistryEntry
 from somestuff.hassstuff.models import EntityRegistryEntry as EntityRegistryEntry
+from somestuff.hassstuff.models import FloorRegistryEntry as FloorRegistryEntry
 from somestuff.hassstuff.models import JsonObject as JsonObject
 from somestuff.hassstuff.models import JsonValue as JsonValue
+from somestuff.hassstuff.models import LabelRegistryEntry as LabelRegistryEntry
 from somestuff.hassstuff.models import State as State
+from somestuff.hassstuff.models import StateChangedData as StateChangedData
+from somestuff.hassstuff.models import StateChangedEvent as StateChangedEvent
 from somestuff.hassstuff.models import StatisticMeta as StatisticMeta
+
+logger = logging.getLogger(__name__)
 
 FALLBACK_URL: Final = "http://homeassistant.local:8123"
 TOKEN_FILE_NAME: Final = "homeassistant_token.local.txt"
@@ -91,6 +102,17 @@ class HassError(RuntimeError):
         self.status_code = status_code
 
 
+class HassConnectionError(HassError):
+    """Raised when the WebSocket connection is missing, lost or closed while a request was pending."""
+
+
+class HassTimeoutError(HassError, TimeoutError):
+    """Raised when a WebSocket request or the connection handshake does not finish in time.
+
+    Also a :class:`TimeoutError`, so callers that caught the bare timeout keep working.
+    """
+
+
 def _expect_list(value: JsonValue, what: str) -> list[JsonObject]:
     """Check that a decoded answer is a list of objects.
 
@@ -140,11 +162,12 @@ class HassConfig:
         url: Base URL without trailing ``/api``, e.g. ``https://ha.example.org``.
         token: Long-lived access token.
         verify_tls: Whether to verify the server certificate.
-        timeout: Per-request timeout in seconds.
+        timeout: Per-request timeout in seconds (REST) resp. overall deadline per WebSocket request and for the
+            connect handshake.
     """
 
     url: str
-    token: str
+    token: str = field(repr=False)
     verify_tls: bool = True
     timeout: float = 30.0
 
@@ -360,19 +383,107 @@ class HassRest:
         return self.request("DELETE", path)
 
 
-class HassWebSocket:
-    """Synchronous client for the ``/api/websocket`` command protocol."""
+def _redact(text: str, token: str) -> str:
+    """Remove the access token from a text destined for an exception or log message.
 
-    def __init__(self, config: HassConfig) -> None:
-        """Store settings; the connection opens in :meth:`__enter__`.
+    Args:
+        text: Original text.
+        token: Access token to hide.
+
+    Returns:
+        ``text`` with every occurrence of the token replaced by ``***``.
+    """
+    return text.replace(token, "***") if token else text
+
+
+class _Pending:
+    """One request waiting for its ``result`` frame."""
+
+    __slots__ = ("done", "frame", "error")
+
+    def __init__(self) -> None:
+        """Create an unresolved waiter."""
+        self.done = threading.Event()
+        self.frame: JsonObject | None = None
+        self.error: HassError | None = None
+
+
+class _Session:
+    """State of exactly one physical connection; a reconnect creates a new one."""
+
+    def __init__(self, conn: ClientConnection) -> None:
+        """Wrap a freshly authenticated connection.
+
+        Args:
+            conn: Authenticated connection.
+        """
+        self.conn = conn
+        self.send_lock = threading.Lock()
+        self.pending: dict[int, _Pending] = {}
+        self.subscriptions: dict[int, Callable[[JsonObject], None]] = {}
+        self.ended = False
+        self.thread: threading.Thread | None = None
+
+
+class HassWebSocket:
+    """Thread-safe synchronous client for the ``/api/websocket`` command protocol.
+
+    After :meth:`connect` (or ``with``) one daemon *reader thread* owns ``recv()`` and routes frames: ``result``
+    frames wake the :meth:`call` waiting for that message id, ``event`` frames go to the callback registered by
+    :meth:`subscribe_events` / :meth:`subscribe_trigger` for that subscription id. Frames for unknown ids are dropped.
+
+    Threading rules:
+
+    * :meth:`call` and all wrappers may be used from any number of threads concurrently.
+    * Event callbacks and the ``on_disconnect`` hook run **on the reader thread**. They must be quick, because
+      a slow callback delays every other frame, and must not call :meth:`call` (or a wrapper, subscribe or
+      unsubscribe): that would deadlock the reader, so it raises :class:`HassError` instead. Hand work to another
+      thread or queue.
+    * Exceptions raised by callbacks and by the hook are logged with ``logging.getLogger(__name__)``
+      (``somestuff.hassstuff.client``, level ERROR, with traceback) and otherwise ignored.
+
+    The library never reconnects by itself. After :meth:`close` or a lost connection :meth:`connect` may be called
+    again on the same instance; it opens a fresh socket, authenticates anew and starts with **no subscriptions**:
+    the caller must re-subscribe and re-read whatever state it needs. Message ids keep counting across connects.
+
+    Attributes:
+        ha_version: Home Assistant version from the hello frame of the current/last connection, ``None`` if unknown.
+    """
+
+    def __init__(
+        self,
+        config: HassConfig,
+        on_disconnect: Callable[[BaseException | None], None] | None = None,
+    ) -> None:
+        """Store settings; the connection opens in :meth:`connect` / :meth:`__enter__`.
 
         Args:
             config: Connection settings.
+            on_disconnect: Called once, on the reader thread, when a connection ends *unexpectedly* (peer closed,
+                socket error). Not called after :meth:`close`, nor for a failed :meth:`connect`. Receives the
+                exception that ended the connection. At that time :attr:`is_connected` is already ``False`` and
+                all pending calls have been failed with :class:`HassConnectionError`.
         """
         self._config = config
-        self._conn: ClientConnection | None = None
-        self._ids = itertools.count(1)
+        self._on_disconnect = on_disconnect
+        self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._local = threading.local()
+        self._session: _Session | None = None
+        self._next_id = 0
         self.ha_version: str | None = None
+
+    # ---- lifecycle -------------------------------------------------------------------------------------------
+
+    @property
+    def is_connected(self) -> bool:
+        """Whether an authenticated connection is currently usable.
+
+        Returns:
+            ``False`` before :meth:`connect`, after :meth:`close` and as soon as a loss was detected.
+        """
+        with self._lock:
+            return self._session is not None and not self._session.ended
 
     def __enter__(self) -> Self:
         """Connect and authenticate.
@@ -381,25 +492,9 @@ class HassWebSocket:
             This client.
 
         Raises:
-            HassError: If authentication fails.
+            HassError: If connecting or authenticating fails.
         """
-        ssl_ctx: ssl.SSLContext | None = None
-        if self._config.ws_url.startswith("wss://"):
-            ssl_ctx = ssl.create_default_context()
-            if not self._config.verify_tls:
-                ssl_ctx.check_hostname = False
-                ssl_ctx.verify_mode = ssl.CERT_NONE
-        self._conn = connect(self._config.ws_url, ssl=ssl_ctx, max_size=None, open_timeout=self._config.timeout)
-        try:
-            hello = self._recv()
-            self.ha_version = str(hello.get("ha_version"))
-            self._send({"type": "auth", "access_token": self._config.token})
-            answer = self._recv()
-            if answer.get("type") != "auth_ok":
-                raise HassError(f"websocket auth failed: {answer.get('message', answer)}")
-        except BaseException:
-            self._close()
-            raise
+        self.connect()
         return self
 
     def __exit__(
@@ -412,66 +507,332 @@ class HassWebSocket:
             exc: Exception instance, if any.
             tb: Traceback, if any.
         """
-        self._close()
+        self.close()
 
-    def _close(self) -> None:
-        """Close the connection if it is open."""
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+    def connect(self) -> None:
+        """Open the socket, run the auth handshake and start the reader thread.
 
-    def _send(self, message: JsonObject) -> None:
-        """Send one JSON frame.
+        May be called again after :meth:`close` or after a lost connection; old subscriptions do not survive.
+
+        Raises:
+            HassConnectionError: If already connected, or the socket cannot be opened / breaks during the handshake.
+            HassTimeoutError: If the handshake does not finish within ``config.timeout``.
+            HassError: If the hello frame is unexpected or authentication is rejected.
+        """
+        with self._lifecycle_lock:
+            if self.is_connected:
+                raise HassConnectionError("websocket already connected")
+            token = self._config.token
+            ssl_ctx: ssl.SSLContext | None = None
+            if self._config.ws_url.startswith("wss://"):
+                ssl_ctx = ssl.create_default_context()
+                if not self._config.verify_tls:
+                    ssl_ctx.check_hostname = False
+                    ssl_ctx.verify_mode = ssl.CERT_NONE
+            conn: ClientConnection | None = None
+            try:
+                conn = connect(self._config.ws_url, ssl=ssl_ctx, max_size=None, open_timeout=self._config.timeout)
+                ha_version = self._handshake(conn)
+            except HassError:
+                self._discard(conn)
+                raise
+            except TimeoutError as exc:
+                self._discard(conn)
+                raise HassTimeoutError(f"websocket connect timed out: {_redact(str(exc), token)}") from exc
+            except (OSError, WebSocketException) as exc:
+                self._discard(conn)
+                detail = _redact(f"{type(exc).__name__}: {exc}", token)
+                raise HassConnectionError(f"websocket connect failed: {detail}") from exc
+            except BaseException:
+                self._discard(conn)
+                raise
+            session = _Session(conn)
+            session.thread = threading.Thread(
+                target=self._read_loop, args=(session,), name="hassstuff-reader", daemon=True
+            )
+            self.ha_version = ha_version
+            with self._lock:
+                self._session = session
+            session.thread.start()
+
+    def _handshake(self, conn: ClientConnection) -> str | None:
+        """Check the hello frame and authenticate.
 
         Args:
-            message: Frame payload.
-
-        Raises:
-            HassError: If called outside the context manager.
-        """
-        if self._conn is None:
-            raise HassError("websocket not connected")
-        self._conn.send(json.dumps(message))
-
-    def _recv(self) -> JsonObject:
-        """Receive one JSON frame.
+            conn: Freshly opened connection.
 
         Returns:
-            Decoded frame.
+            The Home Assistant version from the hello frame, ``None`` if absent.
 
         Raises:
-            HassError: If called outside the context manager or the frame is not an object.
+            HassError: If the hello frame is unexpected or authentication is rejected.
         """
-        if self._conn is None:
-            raise HassError("websocket not connected")
-        frame = json.loads(self._conn.recv(timeout=self._config.timeout))
+        token = self._config.token
+        hello = self._decode(conn.recv(timeout=self._config.timeout))
+        if hello.get("type") != "auth_required":
+            raise HassError(f"unexpected websocket hello: type={_redact(str(hello.get('type')), token)}")
+        version = hello.get("ha_version")
+        conn.send(json.dumps({"type": "auth", "access_token": token}))
+        answer = self._decode(conn.recv(timeout=self._config.timeout))
+        if answer.get("type") != "auth_ok":
+            reason = answer.get("message", answer.get("type"))
+            raise HassError(f"websocket auth failed: {_redact(str(reason), token)}")
+        return version if isinstance(version, str) else None
+
+    @staticmethod
+    def _discard(conn: ClientConnection | None) -> None:
+        """Close a connection that never became a session, ignoring errors.
+
+        Args:
+            conn: Connection or ``None``.
+        """
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                logger.debug("closing a failed websocket connection raised", exc_info=True)
+
+    def close(self) -> None:
+        """Close the connection deliberately.
+
+        Pending calls fail with :class:`HassConnectionError`, subscriptions are dropped and ``on_disconnect`` is
+        *not* called. Idempotent. When called from an event callback the reader thread is not joined.
+        """
+        with self._lock:
+            session = self._session
+        if session is None:
+            return
+        self._end(session, None, deliberate=True)
+        thread = session.thread
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=self._config.timeout)
+
+    def _end(self, session: _Session, cause: BaseException | None, *, deliberate: bool) -> None:
+        """End a session exactly once: mark it dead, fail waiters, close the socket, maybe call the hook.
+
+        Args:
+            session: Session to end.
+            cause: Exception that ended the connection, ``None`` for a deliberate close.
+            deliberate: ``True`` for :meth:`close`; suppresses the ``on_disconnect`` hook.
+        """
+        with self._lock:
+            if session.ended:
+                return
+            session.ended = True
+            if self._session is session:
+                self._session = None
+            waiting = list(session.pending.values())
+            session.pending.clear()
+            session.subscriptions.clear()
+        if deliberate:
+            reason = "websocket closed"
+        else:
+            reason = _redact(f"websocket connection lost: {type(cause).__name__}: {cause}", self._config.token)
+        error = HassConnectionError(reason)
+        for pending in waiting:
+            pending.error = error
+            pending.done.set()
+        self._discard(session.conn)
+        if not deliberate and self._on_disconnect is not None:
+            try:
+                self._on_disconnect(cause)
+            except Exception:
+                logger.exception("on_disconnect hook raised")
+
+    # ---- reader thread ---------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _decode(raw: str | bytes) -> JsonObject:
+        """Decode one frame.
+
+        Args:
+            raw: Text or binary frame.
+
+        Returns:
+            The decoded object.
+
+        Raises:
+            HassError: If the frame is not valid JSON or not an object.
+        """
+        try:
+            frame = json.loads(raw)
+        except ValueError as exc:
+            raise HassError("unexpected websocket frame: not JSON") from exc
         if not isinstance(frame, dict):
-            raise HassError(f"unexpected websocket frame: {frame!r}")
+            raise HassError(f"unexpected websocket frame: {type(frame).__name__}")
         return frame
 
-    def call(self, msg_type: str, **payload: JsonValue) -> JsonValue:
-        """Run one command and wait for its ``result`` frame.
+    def _read_loop(self, session: _Session) -> None:
+        """Reader thread body: route frames until the connection ends.
+
+        Args:
+            session: Session whose socket this thread owns.
+        """
+        self._local.in_reader = True
+        cause: BaseException | None = None
+        try:
+            while True:
+                raw = session.conn.recv()
+                try:
+                    frame = self._decode(raw)
+                except HassError:
+                    logger.warning("dropping undecodable websocket frame")
+                    continue
+                self._route(session, frame)
+        except Exception as exc:
+            cause = exc
+        self._end(session, cause, deliberate=False)
+
+    def _route(self, session: _Session, frame: JsonObject) -> None:
+        """Deliver one frame to its waiter or subscription.
+
+        Args:
+            session: Session the frame belongs to.
+            frame: Decoded frame.
+        """
+        frame_id = frame.get("id")
+        if not isinstance(frame_id, int):
+            return
+        kind = frame.get("type")
+        if kind == "result":
+            with self._lock:
+                pending = session.pending.pop(frame_id, None)
+            if pending is not None:
+                pending.frame = frame
+                pending.done.set()
+        elif kind == "event":
+            with self._lock:
+                callback = session.subscriptions.get(frame_id)
+            event = frame.get("event")
+            if callback is None or not isinstance(event, dict):
+                return
+            try:
+                callback(event)
+            except Exception:
+                logger.exception("event callback of subscription %d raised", frame_id)
+
+    # ---- requests --------------------------------------------------------------------------------------------
+
+    def request(
+        self,
+        msg_type: str,
+        payload: JsonObject | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> JsonValue:
+        """Run one command and wait for its ``result`` frame; thread-safe.
 
         Args:
             msg_type: Command type, e.g. ``config/entity_registry/list``.
-            **payload: Additional command fields.
+            payload: Additional command fields; must not contain ``id`` or ``type``.
+            timeout: Overall deadline in seconds for sending and waiting; ``config.timeout`` if ``None``.
 
         Returns:
             The ``result`` member of the answer.
 
         Raises:
-            HassError: If Home Assistant reports ``success: false``.
+            HassError: If Home Assistant reports ``success: false``, the payload contains ``id``/``type``, or this is
+                called on the reader thread (from an event callback or the disconnect hook).
+            HassConnectionError: If not connected, or the connection is lost before the answer arrived.
+            HassTimeoutError: If no answer arrives within the deadline. A late answer is dropped.
         """
-        msg_id = next(self._ids)
-        self._send({"id": msg_id, "type": msg_type, **payload})
-        while True:
-            frame = self._recv()
-            if frame.get("id") != msg_id or frame.get("type") != "result":
-                continue
-            if not frame.get("success"):
-                error = frame.get("error")
-                raise HassError(f"{msg_type}: {json.dumps(error, ensure_ascii=False)}")
-            return frame.get("result")
+        return self._request(msg_type, payload, timeout, None)[1]
+
+    def _request(
+        self,
+        msg_type: str,
+        payload: JsonObject | None,
+        timeout: float | None,
+        subscriber: Callable[[JsonObject], None] | None,
+    ) -> tuple[int, JsonValue]:
+        """Implement :meth:`request`, optionally registering an event subscriber under the new message id.
+
+        Args:
+            msg_type: Command type.
+            payload: Additional command fields.
+            timeout: Overall deadline in seconds, ``None`` for ``config.timeout``.
+            subscriber: Event callback to register under the message id before the frame is sent.
+
+        Returns:
+            The message id and the ``result`` member of the answer.
+        """
+        if getattr(self._local, "in_reader", False):
+            raise HassError(
+                f"{msg_type}: cannot be called from the reader thread (event callback / on_disconnect hook); "
+                "hand the work to another thread"
+            )
+        fields = payload or {}
+        clash = sorted({"id", "type"} & fields.keys())
+        if clash:
+            raise HassError(f"{msg_type}: payload must not contain {', '.join(clash)}")
+        deadline = time.monotonic() + (self._config.timeout if timeout is None else timeout)
+        pending = _Pending()
+        with self._lock:
+            session = self._session
+            if session is None or session.ended:
+                raise HassConnectionError("websocket not connected")
+            self._next_id += 1
+            msg_id = self._next_id
+            session.pending[msg_id] = pending
+            if subscriber is not None:
+                session.subscriptions[msg_id] = subscriber
+        try:
+            data = json.dumps({**fields, "id": msg_id, "type": msg_type})
+            with session.send_lock:
+                session.conn.send(data)
+        except BaseException as exc:
+            self._forget(session, msg_id, drop_subscription=True)
+            if isinstance(exc, (OSError, WebSocketException)):
+                # A broken socket: make the reader notice so that the hook fires.
+                self._discard(session.conn)
+                detail = _redact(f"{type(exc).__name__}: {exc}", self._config.token)
+                raise HassConnectionError(f"{msg_type}: send failed: {detail}") from exc
+            raise
+        if not pending.done.wait(max(0.0, deadline - time.monotonic())):
+            self._forget(session, msg_id, drop_subscription=True)
+            if not pending.done.is_set():
+                raise HassTimeoutError(f"{msg_type}: no answer within the deadline")
+        if pending.error is not None:
+            raise pending.error
+        frame = pending.frame
+        if frame is None:
+            raise HassConnectionError(f"{msg_type}: no answer")
+        if not frame.get("success"):
+            if subscriber is not None:
+                self._forget(session, msg_id, drop_subscription=True)
+            error = frame.get("error")
+            raise HassError(f"{msg_type}: {json.dumps(error, ensure_ascii=False)}")
+        return msg_id, frame.get("result")
+
+    def _forget(self, session: _Session, msg_id: int, *, drop_subscription: bool) -> None:
+        """Remove the bookkeeping of one request.
+
+        Args:
+            session: Session the request ran on.
+            msg_id: Message id.
+            drop_subscription: Also remove an event subscription registered under the id.
+        """
+        with self._lock:
+            session.pending.pop(msg_id, None)
+            if drop_subscription:
+                session.subscriptions.pop(msg_id, None)
+
+    def call(self, msg_type: str, **payload: JsonValue) -> JsonValue:
+        """Run one command and wait for its ``result`` frame; see :meth:`request` for threading and timeouts.
+
+        Args:
+            msg_type: Command type, e.g. ``config/entity_registry/list``.
+            **payload: Additional command fields; ``id`` and ``type`` are reserved.
+
+        Returns:
+            The ``result`` member of the answer.
+
+        Raises:
+            HassError: If Home Assistant reports ``success: false`` or the payload uses a reserved key.
+            HassConnectionError: If not connected or the connection is lost meanwhile.
+            HassTimeoutError: If no answer arrives within ``config.timeout``.
+        """
+        return self.request(msg_type, payload)
 
     def call_list(self, msg_type: str, **payload: JsonValue) -> list[JsonObject]:
         """Run a command whose result is a list of objects.
@@ -502,6 +863,143 @@ class HassWebSocket:
             HassError: If the command fails or the result is not an object.
         """
         return _expect_object(self.call(msg_type, **payload), msg_type)
+
+    # ---- subscriptions ---------------------------------------------------------------------------------------
+
+    def subscribe_events(self, callback: Callable[[JsonObject], None], event_type: str | None = None) -> int:
+        """Subscribe to bus events, e.g. ``state_changed``.
+
+        The callback receives the ``event`` object of every matching event frame (``event_type``, ``data``,
+        ``origin``, ``time_fired``, ``context``; see :class:`StateChangedEvent`) and runs on the reader thread, see
+        the class docstring. The subscription ends with :meth:`unsubscribe`, :meth:`close` or a lost connection.
+
+        Args:
+            callback: Receiver of the event objects.
+            event_type: Event type to listen for; all events if ``None``.
+
+        Returns:
+            The subscription id for :meth:`unsubscribe`.
+
+        Raises:
+            HassError: As :meth:`call`.
+        """
+        payload: JsonObject = {} if event_type is None else {"event_type": event_type}
+        return self._subscribe("subscribe_events", payload, callback)
+
+    def subscribe_trigger(self, callback: Callable[[JsonObject], None], trigger: JsonObject | list[JsonObject]) -> int:
+        """Subscribe to an automation trigger definition.
+
+        Args:
+            callback: Receiver of the event objects (``variables`` and ``context``); runs on the reader thread.
+            trigger: One trigger or a list of triggers, in the automation trigger syntax.
+
+        Returns:
+            The subscription id for :meth:`unsubscribe`.
+
+        Raises:
+            HassError: As :meth:`call`.
+        """
+        return self._subscribe("subscribe_trigger", {"trigger": cast(JsonValue, trigger)}, callback)
+
+    def _subscribe(self, msg_type: str, payload: JsonObject, callback: Callable[[JsonObject], None]) -> int:
+        """Send a subscribing command, registering the callback before the frame goes out.
+
+        Args:
+            msg_type: Subscribing command type.
+            payload: Command fields.
+            callback: Event receiver.
+
+        Returns:
+            The subscription id (the message id of the command).
+        """
+        subscription_id, _ = self._request(msg_type, payload, None, callback)
+        return subscription_id
+
+    def unsubscribe(self, subscription_id: int) -> None:
+        """Cancel a subscription.
+
+        An id that is not (or no longer) known, e.g. because the connection was lost and re-established, is
+        ignored without contacting Home Assistant.
+
+        Args:
+            subscription_id: Id returned by a ``subscribe_*`` method.
+
+        Raises:
+            HassError: As :meth:`call`, if the cancel command itself fails.
+        """
+        with self._lock:
+            session = self._session
+            known = session is not None and session.subscriptions.pop(subscription_id, None) is not None
+        if known:
+            self.call("unsubscribe_events", subscription=subscription_id)
+
+    # ---- typed wrappers --------------------------------------------------------------------------------------
+
+    def get_states(self) -> list[State]:
+        """Fetch all entity states.
+
+        Returns:
+            One state per entity.
+
+        Raises:
+            HassError: If the command fails or the result is not a list of objects.
+        """
+        return cast(list[State], self.call_list("get_states"))
+
+    def get_config(self) -> JsonObject:
+        """Fetch the Home Assistant core configuration.
+
+        Returns:
+            The configuration object.
+
+        Raises:
+            HassError: If the command fails or the result is not an object.
+        """
+        return self.call_object("get_config")
+
+    def get_services(self) -> JsonObject:
+        """Fetch the service descriptions, keyed by domain and service.
+
+        Returns:
+            Mapping ``domain -> service -> description``.
+
+        Raises:
+            HassError: If the command fails or the result is not an object.
+        """
+        return self.call_object("get_services")
+
+    def call_service(
+        self,
+        domain: str,
+        service: str,
+        *,
+        target: JsonObject | None = None,
+        service_data: JsonObject | None = None,
+        return_response: bool = False,
+    ) -> JsonValue:
+        """Call a Home Assistant service.
+
+        Args:
+            domain: Service domain, e.g. ``light``.
+            service: Service name, e.g. ``turn_on``.
+            target: ``entity_id`` / ``device_id`` / ``area_id`` / ``label_id`` / ``floor_id`` selection.
+            service_data: Service fields.
+            return_response: Ask Home Assistant to return the service response (only for services that support it).
+
+        Returns:
+            The ``result`` member: an object with ``context`` and, if requested, ``response``.
+
+        Raises:
+            HassError: As :meth:`call`.
+        """
+        payload: JsonObject = {"domain": domain, "service": service}
+        if target is not None:
+            payload["target"] = target
+        if service_data is not None:
+            payload["service_data"] = service_data
+        if return_response:
+            payload["return_response"] = True
+        return self.request("call_service", payload)
 
     def entity_registry(self) -> list[EntityRegistryEntry]:
         """Fetch the entity registry.
@@ -535,6 +1033,28 @@ class HassWebSocket:
             HassError: If the command fails or the result is not a list of objects.
         """
         return cast(list[AreaRegistryEntry], self.call_list("config/area_registry/list"))
+
+    def label_registry(self) -> list[LabelRegistryEntry]:
+        """Fetch the label registry.
+
+        Returns:
+            All registry entries.
+
+        Raises:
+            HassError: If the command fails or the result is not a list of objects.
+        """
+        return cast(list[LabelRegistryEntry], self.call_list("config/label_registry/list"))
+
+    def floor_registry(self) -> list[FloorRegistryEntry]:
+        """Fetch the floor registry.
+
+        Returns:
+            All registry entries.
+
+        Raises:
+            HassError: If the command fails or the result is not a list of objects.
+        """
+        return cast(list[FloorRegistryEntry], self.call_list("config/floor_registry/list"))
 
     def statistic_ids(self, statistic_type: str | None = None) -> list[StatisticMeta]:
         """Fetch the statistics known to the recorder.

@@ -94,7 +94,12 @@ raise `HassError` (with the path or command in the message) if it does not match
 | `HassWebSocket.entity_registry()`                | `list[EntityRegistryEntry]` | as `call_list`                |
 | `HassWebSocket.device_registry()`                | `list[DeviceRegistryEntry]` | as `call_list`                |
 | `HassWebSocket.area_registry()`                  | `list[AreaRegistryEntry]`   | as `call_list`                |
+| `HassWebSocket.label_registry()`                 | `list[LabelRegistryEntry]`  | as `call_list`                |
+| `HassWebSocket.floor_registry()`                 | `list[FloorRegistryEntry]`  | as `call_list`                |
 | `HassWebSocket.statistic_ids(statistic_type)`    | `list[StatisticMeta]`       | as `call_list`                |
+| `HassWebSocket.get_states()`                     | `list[State]`               | as `call_list`                |
+| `HassWebSocket.get_config()`, `get_services()`   | `JsonObject`                | as `call_object`              |
+| `HassWebSocket.call_service(domain, service, *, target, service_data, return_response)` | `JsonValue` | -        |
 
 The typed methods narrow with `cast` after the shape check; fields are not validated. The `TypedDict`s live in
 `somestuff.hassstuff.models` and are re-exported from `somestuff.hassstuff.client`. All are `total=False`, so
@@ -109,6 +114,38 @@ is typed `object`, which only fails once the value is used as a concrete type.
 | `DeviceRegistryEntry` | WS `config/device_registry/list` |
 | `AreaRegistryEntry`   | WS `config/area_registry/list`   |
 | `StatisticMeta`       | WS `recorder/list_statistic_ids` |
+| `LabelRegistryEntry`  | WS `config/label_registry/list`  |
+| `FloorRegistryEntry`  | WS `config/floor_registry/list`  |
+| `StateChangedEvent`   | `state_changed` event object (`data`: `StateChangedData`) |
+
+### Long-lived WebSocket connection (events, threads, reconnect)
+
+`HassWebSocket` runs one daemon reader thread per connection. `call()` is thread-safe; the timeout
+(`HassConfig.timeout`, or `request(msg_type, payload, timeout=...)`) is an overall deadline per request, and an idle
+connection never times out.
+
+```python
+def on_event(event: JsonObject) -> None:  # runs on the reader thread: be quick, never call ws.call() here
+    ...
+
+def on_lost(exc: BaseException | None) -> None:  # reader thread, once, not after close(); hand off to your own thread
+    ...
+
+ws = HassWebSocket(config, on_disconnect=on_lost)
+ws.connect()  # or `with ws:`; close() is the counterpart
+sub = ws.subscribe_events(on_event, "state_changed")  # also: subscribe_trigger(); ws.unsubscribe(sub)
+states = ws.get_states()
+ws.call_service("light", "turn_on", target={"entity_id": "light.a"})
+```
+
+- Errors: everything is a `HassError`; `HassConnectionError` (not connected / connection lost, pending calls are failed
+  with it) and `HassTimeoutError` (also a `TimeoutError`) are subclasses.
+- On an unexpected loss `is_connected` becomes `False`, pending calls fail, then `on_disconnect` is called. There is no
+  automatic reconnect: call `connect()` again (own back-off), which opens a fresh authenticated socket with **no
+  subscriptions** - re-subscribe and re-read states and registries.
+- Exceptions in callbacks and in the hook are logged via `logging.getLogger("somestuff.hassstuff.client")` and
+  swallowed. `HassConfig.token` is excluded from `repr()` and from error messages.
+- `call()` rejects the reserved payload keys `id` and `type`.
 
 ## Limits
 

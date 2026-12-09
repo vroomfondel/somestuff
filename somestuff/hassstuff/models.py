@@ -105,3 +105,45 @@ class StatisticMeta(TypedDict, total=False):
     statistics_unit_of_measurement: str | None
     display_unit_of_measurement: str | None
     unit_class: str | None
+
+
+class LabelRegistryEntry(TypedDict, total=False):
+    """Label registry entry as returned by WS config/label_registry/list."""
+
+    label_id: str
+    name: str
+    color: str | None
+    icon: str | None
+    description: str | None
+    created_at: float
+    modified_at: float
+
+
+class FloorRegistryEntry(TypedDict, total=False):
+    """Floor registry entry as returned by WS config/floor_registry/list."""
+
+    floor_id: str
+    name: str
+    level: int | None
+    icon: str | None
+    aliases: list[str]
+    created_at: float
+    modified_at: float
+
+
+class StateChangedData(TypedDict, total=False):
+    """``data`` of a ``state_changed`` event; ``old_state``/``new_state`` are ``None`` on creation/removal."""
+
+    entity_id: str
+    old_state: State | None
+    new_state: State | None
+
+
+class StateChangedEvent(TypedDict, total=False):
+    """``state_changed`` event object as passed to a ``subscribe_events`` callback."""
+
+    event_type: str
+    data: StateChangedData
+    origin: str
+    time_fired: str
+    context: Context

@@ -1,12 +1,19 @@
 """Tests for somestuff.hassstuff (client + CLI, no live Home Assistant)."""
 
 import json
+import logging
+import queue
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 import pytest
 import typer
 from typer.testing import CliRunner
+from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosedOK
 
 from somestuff.hassstuff import cli
 from somestuff.hassstuff import client
@@ -14,8 +21,10 @@ from somestuff.hassstuff.client import FALLBACK_URL
 from somestuff.hassstuff.client import TOKEN_FILE_NAME
 from somestuff.hassstuff.client import URL_FILE_NAME
 from somestuff.hassstuff.client import HassConfig
+from somestuff.hassstuff.client import HassConnectionError
 from somestuff.hassstuff.client import HassError
 from somestuff.hassstuff.client import HassRest
+from somestuff.hassstuff.client import HassTimeoutError
 from somestuff.hassstuff.client import HassWebSocket
 
 CONFIG = HassConfig(url="http://ha.test:8123", token="secret")
@@ -146,19 +155,66 @@ def test_rest_error_carries_status() -> None:
 
 
 class FakeConnection:
+    """Scripted peer for the threaded client.
+
+    The first two frames (hello, auth answer) are readable at once; every later frame is released by the next
+    non-auth ``send`` up to and including the next ``result`` frame, so pre-scripted answers reach the reader
+    thread only after the matching request exists.
+    """
+
     def __init__(self, frames: list[dict[str, object]]) -> None:
-        self.frames = [json.dumps(f) for f in frames]
+        self.queue: queue.Queue[str | BaseException] = queue.Queue()
+        for frame in frames[:2]:
+            self.queue.put(json.dumps(frame))
+        self.rest = [json.dumps(f) for f in frames[2:]]
         self.sent: list[dict[str, object]] = []
         self.closed = False
+        self.on_send: Callable[[dict[str, object]], None] | None = None
+        self.sent_event = threading.Condition()
 
     def recv(self, timeout: float | None = None) -> str:
-        return self.frames.pop(0)
+        try:
+            item = self.queue.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError("timed out waiting for a frame") from None
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
     def send(self, message: str) -> None:
-        self.sent.append(json.loads(message))
+        if self.closed:
+            raise ConnectionClosedError(None, None)
+        frame = json.loads(message)
+        with self.sent_event:
+            self.sent.append(frame)
+            self.sent_event.notify_all()
+        if frame.get("type") == "auth":
+            return
+        while self.rest:
+            raw = self.rest.pop(0)
+            self.queue.put(raw)
+            if json.loads(raw).get("type") == "result":
+                break
+        if self.on_send is not None:
+            self.on_send(frame)
 
     def close(self) -> None:
         self.closed = True
+        self.queue.put(ConnectionClosedOK(None, None))
+
+    # helpers for the threaded tests
+    def push(self, frame: dict[str, object]) -> None:
+        self.queue.put(json.dumps(frame))
+
+    def drop(self) -> None:
+        """Peer vanishes: recv raises ConnectionClosedError, further sends fail."""
+        self.closed = True
+        self.queue.put(ConnectionClosedError(None, None))
+
+    def wait_sent(self, count: int, timeout: float = 5.0) -> None:
+        """Block until ``count`` frames (auth included) were sent."""
+        with self.sent_event:
+            assert self.sent_event.wait_for(lambda: len(self.sent) >= count, timeout), self.sent
 
 
 def _fake_connect(monkeypatch: pytest.MonkeyPatch, conn: FakeConnection) -> None:
@@ -425,7 +481,484 @@ def test_model_names_importable_from_client() -> None:
         "DeviceRegistryEntry",
         "AreaRegistryEntry",
         "StatisticMeta",
+        "LabelRegistryEntry",
+        "FloorRegistryEntry",
+        "StateChangedData",
+        "StateChangedEvent",
     ):
         assert getattr(client, name) is getattr(models, name)
     assert not hasattr(models, "DEFAULT_URL")
     assert not hasattr(models, "DEFAULT_TOKEN_FILE")
+
+
+# ---- threaded WebSocket client ---------------------------------------------------------------------------------
+
+HANDSHAKE: list[dict[str, object]] = [{"type": "auth_required", "ha_version": "2026.11.0"}, {"type": "auth_ok"}]
+
+
+def _result(msg_id: object, result: object = None, success: bool = True) -> dict[str, object]:
+    return {"id": msg_id, "type": "result", "success": success, "result": result}
+
+
+def _connections(monkeypatch: pytest.MonkeyPatch, count: int = 1) -> list[FakeConnection]:
+    """Make successive ``connect()`` calls hand out ``count`` fresh scripted peers."""
+    conns = [FakeConnection(list(HANDSHAKE)) for _ in range(count)]
+    todo = list(conns)
+    monkeypatch.setattr(client, "connect", lambda *args, **kwargs: todo.pop(0))
+    return conns
+
+
+def _auto_reply(conn: FakeConnection, results: dict[str, object] | None = None) -> None:
+    answers = results or {}
+
+    def reply(frame: dict[str, object]) -> None:
+        if frame.get("type") != "auth":
+            conn.push(_result(frame["id"], answers.get(str(frame["type"]))))
+
+    conn.on_send = reply
+
+
+def _in_thread(fn: Callable[[], object]) -> tuple[threading.Thread, list[object]]:
+    """Run ``fn`` on a thread; the list receives the return value or the raised exception."""
+    out: list[object] = []
+
+    def run() -> None:
+        try:
+            out.append(fn())
+        except BaseException as exc:
+            out.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, out
+
+
+def _wait_for(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
+    end = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < end, "condition not reached"
+        time.sleep(0.005)
+
+
+def test_lifecycle_connect_close_and_context_manager(monkeypatch: pytest.MonkeyPatch) -> None:
+    conns = _connections(monkeypatch, 2)
+    ws = HassWebSocket(CONFIG)
+    assert not ws.is_connected
+    ws.connect()
+    assert ws.is_connected
+    assert ws.ha_version == "2026.11.0"
+    with pytest.raises(HassConnectionError, match="already connected"):
+        ws.connect()
+    ws.close()
+    ws.close()
+    assert not ws.is_connected and conns[0].closed
+    with ws:
+        assert ws.is_connected
+    assert not ws.is_connected and conns[1].closed
+
+
+def test_call_without_connection_raises_connection_error() -> None:
+    with pytest.raises(HassConnectionError, match="not connected"):
+        HassWebSocket(CONFIG).call("x")
+
+
+def test_hello_is_checked_and_missing_version_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    bad = FakeConnection([{"type": "something"}, {"type": "auth_ok"}])
+    monkeypatch.setattr(client, "connect", lambda *a, **k: bad)
+    ws = HassWebSocket(CONFIG)
+    with pytest.raises(HassError, match="unexpected websocket hello"):
+        ws.connect()
+    assert bad.closed and not ws.is_connected
+    good = FakeConnection([{"type": "auth_required"}, {"type": "auth_ok"}])
+    monkeypatch.setattr(client, "connect", lambda *a, **k: good)
+    with ws:
+        assert ws.ha_version is None
+
+
+def test_connect_errors_are_wrapped_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args: object, **kwargs: object) -> FakeConnection:
+        raise OSError("refused for token=secret")
+
+    monkeypatch.setattr(client, "connect", boom)
+    with pytest.raises(HassConnectionError) as exc_info:
+        HassWebSocket(CONFIG).connect()
+    assert "secret" not in str(exc_info.value)
+
+    def slow(*args: object, **kwargs: object) -> FakeConnection:
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(client, "connect", slow)
+    with pytest.raises(HassTimeoutError) as timeout_info:
+        HassWebSocket(CONFIG).connect()
+    assert isinstance(timeout_info.value, TimeoutError) and isinstance(timeout_info.value, HassError)
+
+
+def test_handshake_timeout_and_drop_are_wrapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    silent = FakeConnection([])
+    monkeypatch.setattr(client, "connect", lambda *a, **k: silent)
+    with pytest.raises(HassTimeoutError):
+        HassWebSocket(HassConfig(url="http://ha.test", token="secret", timeout=0.05)).connect()
+    assert silent.closed
+    dropped = FakeConnection([])
+    dropped.queue.put(ConnectionClosedError(None, None))
+    monkeypatch.setattr(client, "connect", lambda *a, **k: dropped)
+    with pytest.raises(HassConnectionError):
+        HassWebSocket(CONFIG).connect()
+
+
+def test_token_not_in_repr_or_auth_failure() -> None:
+    assert "secret" not in repr(CONFIG)
+    assert CONFIG.token == "secret"
+
+
+def test_auth_failure_message_does_not_leak_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = FakeConnection([HANDSHAKE[0], {"type": "auth_invalid", "message": "bad token secret!"}])
+    monkeypatch.setattr(client, "connect", lambda *a, **k: conn)
+    with pytest.raises(HassError) as exc_info:
+        HassWebSocket(CONFIG).connect()
+    assert "secret" not in str(exc_info.value)
+    assert "auth failed" in str(exc_info.value)
+
+
+def test_events_delivered_while_call_in_flight(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    events: list[object] = []
+    with HassWebSocket(CONFIG) as ws:
+        conn.on_send = lambda frame: conn.push(_result(frame["id"])) if frame["type"] == "subscribe_events" else None
+        sub = ws.subscribe_events(events.append, "state_changed")
+        assert sub == 1
+        assert conn.sent[1] == {"id": 1, "type": "subscribe_events", "event_type": "state_changed"}
+        thread, out = _in_thread(lambda: ws.call("slow/command"))
+        conn.wait_sent(3)
+        conn.push({"id": sub, "type": "event", "event": {"event_type": "state_changed", "n": 1}})
+        conn.push({"id": 999, "type": "event", "event": {"dropped": True}})
+        conn.push({"id": sub, "type": "event", "event": {"event_type": "state_changed", "n": 2}})
+        _wait_for(lambda: len(events) == 2)
+        assert thread.is_alive()
+        conn.push(_result(2, "done"))
+        thread.join(5)
+        assert out == ["done"]
+        assert [e["n"] for e in events if isinstance(e, dict)] == [1, 2]
+
+
+def test_subscribe_all_events_and_unsubscribe(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    _auto_reply(conn)
+    events: list[object] = []
+    with HassWebSocket(CONFIG) as ws:
+        sub = ws.subscribe_events(events.append)
+        ws.unsubscribe(sub)
+        ws.unsubscribe(sub)
+        ws.unsubscribe(12345)
+        conn.push({"id": sub, "type": "event", "event": {"late": 1}})
+        ws.call("ping")
+        assert events == []
+    assert conn.sent[1:] == [
+        {"id": 1, "type": "subscribe_events"},
+        {"id": 2, "type": "unsubscribe_events", "subscription": 1},
+        {"id": 3, "type": "ping"},
+    ]
+
+
+def test_subscribe_trigger_and_failed_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    replies = [_result(1, None), _result(2, None, success=False), _result(3, None)]
+    conn.on_send = lambda frame: conn.push(replies.pop(0)) if frame["type"] != "auth" else None
+    events: list[object] = []
+    with HassWebSocket(CONFIG) as ws:
+        sub = ws.subscribe_trigger(events.append, {"platform": "state", "entity_id": "light.a"})
+        conn.push({"id": sub, "type": "event", "event": {"variables": {}}})
+        _wait_for(lambda: len(events) == 1)
+        with pytest.raises(HassError):
+            ws.subscribe_events(events.append)
+        conn.push({"id": 2, "type": "event", "event": {"x": 1}})
+        ws.unsubscribe(sub)
+    assert conn.sent[1]["trigger"] == {"platform": "state", "entity_id": "light.a"}
+    assert len(events) == 1
+
+
+def test_concurrent_calls_get_their_own_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    with HassWebSocket(CONFIG) as ws:
+        t1, out1 = _in_thread(lambda: ws.call("first"))
+        conn.wait_sent(2)
+        t2, out2 = _in_thread(lambda: ws.call("second"))
+        conn.wait_sent(3)
+        ids = {str(f["type"]): f["id"] for f in conn.sent[1:]}
+        conn.push(_result(ids["second"], "B"))
+        t2.join(5)
+        assert out2 == ["B"] and t1.is_alive()
+        conn.push(_result(ids["first"], "A"))
+        t1.join(5)
+        assert out1 == ["A"]
+
+
+def test_request_deadline_expires_and_late_answer_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    with HassWebSocket(CONFIG) as ws:
+        start = time.monotonic()
+        with pytest.raises(HassTimeoutError) as exc_info:
+            ws.request("never", timeout=0.1)
+        assert 0.09 <= time.monotonic() - start < 3
+        assert isinstance(exc_info.value, TimeoutError) and isinstance(exc_info.value, HassError)
+        assert ws.is_connected
+        conn.push(_result(1, "late"))
+        _auto_reply(conn, {"next": "ok"})
+        assert ws.call("next") == "ok"
+
+
+def test_deadline_is_per_request_not_per_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    stop = threading.Event()
+
+    def chatter() -> None:
+        while not stop.is_set():
+            conn.push({"id": 77, "type": "event", "event": {}})
+            time.sleep(0.01)
+
+    noise = threading.Thread(target=chatter, daemon=True)
+    with HassWebSocket(HassConfig(url="http://ha.test", token="secret", timeout=0.2)) as ws:
+        noise.start()
+        start = time.monotonic()
+        with pytest.raises(HassTimeoutError):
+            ws.call("never")
+        stop.set()
+        assert time.monotonic() - start < 2
+
+
+def test_idle_connection_outlives_request_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    _auto_reply(conn, {"ping": "pong"})
+    with HassWebSocket(HassConfig(url="http://ha.test", token="secret", timeout=0.1)) as ws:
+        time.sleep(0.4)
+        assert ws.is_connected
+        assert ws.call("ping") == "pong"
+
+
+def test_peer_drop_fails_pending_fires_hook_once_and_allows_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = _connections(monkeypatch, 2)
+    seen: list[tuple[bool, BaseException | None]] = []
+    ws = HassWebSocket(CONFIG, on_disconnect=lambda exc: seen.append((ws.is_connected, exc)))
+    ws.connect()
+    first.on_send = lambda frame: first.push(_result(frame["id"])) if frame["type"] == "subscribe_events" else None
+    old_events: list[object] = []
+    old_sub = ws.subscribe_events(old_events.append)
+    thread, out = _in_thread(lambda: ws.call("pending"))
+    first.wait_sent(3)
+    first.drop()
+    thread.join(5)
+    assert len(out) == 1 and isinstance(out[0], HassConnectionError)
+    _wait_for(lambda: len(seen) == 1)
+    time.sleep(0.05)
+    assert len(seen) == 1 and seen[0][0] is False and isinstance(seen[0][1], ConnectionClosedError)
+    assert not ws.is_connected
+    with pytest.raises(HassConnectionError):
+        ws.call("after")
+    ws.close()
+    assert len(seen) == 1
+
+    ws.connect()
+    assert ws.is_connected
+    _auto_reply(second, {"ping": "pong"})
+    ws.unsubscribe(old_sub)
+    second.push({"id": old_sub, "type": "event", "event": {"stale": True}})
+    assert ws.call("ping") == "pong"
+    assert old_events == []
+    assert [f["type"] for f in second.sent[1:]] == ["ping"]
+    ws.close()
+    assert len(seen) == 1
+
+
+def test_send_failure_is_wrapped_and_fires_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    hook: list[BaseException | None] = []
+    with HassWebSocket(CONFIG, on_disconnect=hook.append) as ws:
+        conn.closed = True  # sends now fail like on a dead socket, recv is not told
+        with pytest.raises(HassConnectionError):
+            ws.call("x")
+        _wait_for(lambda: len(hook) == 1)
+        assert not ws.is_connected
+
+
+def test_deliberate_close_does_not_fire_hook_and_fails_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    hook: list[BaseException | None] = []
+    ws = HassWebSocket(CONFIG, on_disconnect=hook.append)
+    ws.connect()
+    thread, out = _in_thread(lambda: ws.call("pending"))
+    conn.wait_sent(2)
+    ws.close()
+    thread.join(5)
+    assert len(out) == 1 and isinstance(out[0], HassConnectionError)
+    time.sleep(0.05)
+    assert hook == [] and not ws.is_connected
+
+
+def test_failing_disconnect_hook_is_swallowed(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    (conn,) = _connections(monkeypatch)
+
+    def hook(exc: BaseException | None) -> None:
+        raise RuntimeError("hook broke")
+
+    with caplog.at_level(logging.ERROR, logger="somestuff.hassstuff.client"):
+        with HassWebSocket(CONFIG, on_disconnect=hook) as ws:
+            conn.drop()
+            _wait_for(lambda: "on_disconnect hook raised" in caplog.text)
+            assert not ws.is_connected
+
+
+def test_raising_callback_does_not_kill_reader(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    (conn,) = _connections(monkeypatch)
+    conn.on_send = lambda frame: conn.push(_result(frame["id"], "ok"))
+    seen: list[object] = []
+
+    def callback(event: dict[str, object]) -> None:
+        seen.append(event)
+        raise ValueError("callback broke")
+
+    with caplog.at_level(logging.ERROR, logger="somestuff.hassstuff.client"):
+        with HassWebSocket(CONFIG) as ws:
+            sub = ws.subscribe_events(callback)
+            conn.push({"id": sub, "type": "event", "event": {"n": 1}})
+            conn.push({"id": sub, "type": "event", "event": {"n": 2}})
+            _wait_for(lambda: len(seen) == 2)
+            assert ws.call("still/alive") == "ok"
+            assert ws.is_connected
+    assert "callback broke" in caplog.text
+
+
+def test_call_from_reader_thread_raises_instead_of_deadlocking(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    conn.on_send = lambda frame: conn.push(_result(frame["id"], "ok"))
+    outcome: list[BaseException] = []
+
+    def callback(event: dict[str, object]) -> None:
+        try:
+            ws.call("from/callback")
+        except BaseException as exc:
+            outcome.append(exc)
+
+    with HassWebSocket(CONFIG) as ws:
+        sub = ws.subscribe_events(callback)
+        conn.push({"id": sub, "type": "event", "event": {}})
+        _wait_for(lambda: len(outcome) == 1)
+        assert isinstance(outcome[0], HassError) and "reader thread" in str(outcome[0])
+        assert ws.call("fine") == "ok"
+
+
+@pytest.mark.parametrize("key", ["id", "type"])
+def test_payload_cannot_override_id_or_type(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    (conn,) = _connections(monkeypatch)
+    with HassWebSocket(CONFIG) as ws:
+        with pytest.raises(HassError, match=key):
+            ws.call("real/type", **{key: 99})
+        with pytest.raises(HassError, match=key):
+            ws.request("real/type", {key: 99})
+    assert len(conn.sent) == 1  # only the auth frame
+
+
+def test_ws_typed_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    answers: dict[str, object] = {
+        "get_states": [{"entity_id": "light.a", "state": "on"}],
+        "config/label_registry/list": [{"label_id": "l1", "name": "L"}],
+        "config/floor_registry/list": [{"floor_id": "f1", "name": "F"}],
+        "get_config": {"version": "2026.11.0"},
+        "get_services": {"light": {"turn_on": {}}},
+        "call_service": {"context": {"id": "c"}},
+    }
+    _auto_reply(conn, answers)
+    with HassWebSocket(CONFIG) as ws:
+        assert ws.get_states() == answers["get_states"]
+        assert ws.label_registry() == answers["config/label_registry/list"]
+        assert ws.floor_registry() == answers["config/floor_registry/list"]
+        assert ws.get_config() == answers["get_config"]
+        assert ws.get_services() == answers["get_services"]
+        assert ws.call_service("light", "turn_on") == answers["call_service"]
+        ws.call_service(
+            "light",
+            "turn_on",
+            target={"entity_id": "light.a"},
+            service_data={"brightness": 5},
+            return_response=True,
+        )
+    assert [f["type"] for f in conn.sent[1:]] == [
+        "get_states",
+        "config/label_registry/list",
+        "config/floor_registry/list",
+        "get_config",
+        "get_services",
+        "call_service",
+        "call_service",
+    ]
+    assert conn.sent[6] == {"id": 6, "type": "call_service", "domain": "light", "service": "turn_on"}
+    assert conn.sent[7] == {
+        "id": 7,
+        "type": "call_service",
+        "domain": "light",
+        "service": "turn_on",
+        "target": {"entity_id": "light.a"},
+        "service_data": {"brightness": 5},
+        "return_response": True,
+    }
+
+
+def test_ws_typed_wrappers_check_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    (conn,) = _connections(monkeypatch)
+    _auto_reply(conn, {"get_states": {"x": 1}, "get_config": [1]})
+    with HassWebSocket(CONFIG) as ws:
+        with pytest.raises(HassError, match="get_states: expected list"):
+            ws.get_states()
+        with pytest.raises(HassError, match="get_config: expected object"):
+            ws.get_config()
+
+
+def test_real_loopback_roundtrip_events_and_drop() -> None:
+    """End to end against a real websockets server on 127.0.0.1 (ephemeral port)."""
+    from websockets.sync.server import ServerConnection
+    from websockets.sync.server import serve
+
+    handlers: list[ServerConnection] = []
+
+    def handler(conn: ServerConnection) -> None:
+        handlers.append(conn)
+        conn.send(json.dumps({"type": "auth_required", "ha_version": "9.9"}))
+        conn.recv()
+        conn.send(json.dumps({"type": "auth_ok"}))
+        try:
+            for raw in conn:
+                msg = json.loads(raw)
+                if msg["type"] == "die":
+                    conn.close()
+                    break
+                conn.send(json.dumps(_result(msg["id"], "pong")))
+                if msg["type"] == "subscribe_events":
+                    conn.send(json.dumps({"id": msg["id"], "type": "event", "event": {"hello": 1}}))
+        except Exception:
+            pass
+
+    with serve(handler, "127.0.0.1", 0) as server:
+        port = server.socket.getsockname()[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        lost = threading.Event()
+        config = HassConfig(url=f"http://127.0.0.1:{port}", token="secret", timeout=5)
+        ws = HassWebSocket(config, on_disconnect=lambda exc: lost.set())
+        events: list[object] = []
+        ws.connect()
+        assert ws.ha_version == "9.9"
+        ws.subscribe_events(events.append)
+        _wait_for(lambda: events == [{"hello": 1}])
+        assert ws.call("ping") == "pong"
+        with pytest.raises(HassConnectionError):
+            ws.call("die")
+        assert lost.wait(5)
+        assert not ws.is_connected
+        ws.connect()
+        assert ws.call("ping") == "pong"
+        ws.close()
+        server.shutdown()
