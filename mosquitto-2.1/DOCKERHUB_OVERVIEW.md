@@ -2,13 +2,13 @@
 
 # Mosquitto 2.1 MQTT Broker
 
-This directory contains a custom, production-ready build of **Mosquitto 2.1.2**. It is specifically tailored for deployment on Ubuntu-based environments (Ubuntu 24.04) and includes support for modern MQTT features, enhanced security, and containerized orchestration via Kubernetes.
+This directory contains a custom, production-ready build of **Mosquitto 2.1.4**. It is specifically tailored for deployment on Ubuntu-based environments (Ubuntu 24.04) and includes support for modern MQTT features, enhanced security, and containerized orchestration via Kubernetes.
 
 ---
 
 ## 🚀 Features & Usefulness
 
-- **Mosquitto 2.1.2**: Built from source to leverage the latest features, including the new HTTP API.
+- **Mosquitto 2.1.4**: Built from source to leverage the latest features, including the new HTTP API.
 - **Dynamic Security**: Integrated `mosquitto_dynamic_security.so` plugin allows for real-time management of users, groups, and ACLs without broker restarts.
 - **SQLite Persistence**: Utilizes the `mosquitto_persist_sqlite.so` plugin for robust, high-performance persistent storage, superior to standard file-based persistence in containerized environments.
 - **WebSockets Support**: Native support enabled on port `9001`, allowing web-based clients to communicate via MQTT.

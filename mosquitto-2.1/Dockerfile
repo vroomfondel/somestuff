@@ -14,9 +14,9 @@ FROM ubuntu:24.04
 # docker run -it --rm --name haproxy --network=host -v $(pwd)/haproxy_test.cfg:/usr/local/etc/haproxy/haproxy.cfg  haproxy:latest
 
 
-# ORIG FILE from https://github.com/eclipse-mosquitto/mosquitto/archive/refs/tags/2.1.2.tar.gz :: docker :: 2.1-ubuntu
+# ORIG FILE from https://github.com/eclipse-mosquitto/mosquitto/archive/refs/tags/2.1.4.tar.gz :: docker :: 2.1-ubuntu
 
-ENV SRC="https://github.com/eclipse-mosquitto/mosquitto/archive/refs/tags/v2.1.2.tar.gz"
+ENV SRC="https://github.com/eclipse-mosquitto/mosquitto/archive/refs/tags/v2.1.4.tar.gz"
 
 # log-with-ip.patch no longer needed: v2.1.1 natively logs client IP+port in disconnect messages
 
