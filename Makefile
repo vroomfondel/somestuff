@@ -183,7 +183,12 @@ pypipush-%: distcheck-%
 	printf "publishing somestuff-$* %s to %s\n" "$$ver" "$$PYPI_REPO_URL"
 	@hatch publish -n -r "$$PYPI_REPO_URL" -u "$$PYPI_USER" -a "$$PYPI_PASSWORD" build/$*/dist/*
 	idx=$$( [ "$$PYPI_REPO_URL" = https://test.pypi.org/legacy/ ] && echo https://test.pypi.org || echo https://pypi.org )
-	curl -sf "$$idx/simple/somestuff-$*/" | grep -o -E "somestuff_$*-$$ver[^\"<#]*" | sort -u
+	for i in $$(seq 1 24); do
+		curl -sf -H 'Cache-Control: no-cache' "$$idx/simple/somestuff-$*/" | grep -o -E "somestuff_$*-$$ver[^\"<#]*" | sort -u | grep . && exit 0
+		sleep 10
+	done
+	printf "uploaded, but %s not yet listed on %s/simple/somestuff-%s/ after 4 min (CDN cache)\n" "$$ver" "$$idx" "$*" >&2
+	exit 1
 
 dist-all: $(addprefix distcheck-,$(PUBLISHABLE))
 
