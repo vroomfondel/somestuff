@@ -17,6 +17,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping
+from typing import Any
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -57,6 +58,7 @@ __all__ = [
     "decide",
     "format_trace",
     "folder_segment",
+    "guessed_source_tags",
     "plus_details",
     "recipient_matches",
     "resolve_plus_detail",
@@ -121,6 +123,9 @@ class Ctx(BaseModel):
         plus_address: Plain target address of the plus rule.
         folder_field: Name of the intake subfolder field.
         folder_segment_mode: Folder segment fallback: ``off``, ``set`` or ``set_ifempty``.
+        strip_guessed_source: Remove origin tags guessed by paperless-gpt.
+        source_tag_ids: Ids of the origin tags.
+        guess_marker_name: Name of the tag paperless-gpt adds together with its suggestions.
     """
 
     model_config = ConfigDict(validate_assignment=True, arbitrary_types_allowed=True)
@@ -146,6 +151,9 @@ class Ctx(BaseModel):
     plus_address: str | None = None
     folder_field: str = "Intake Folder"
     folder_segment_mode: SetMode = "off"
+    strip_guessed_source: bool = False
+    source_tag_ids: set[int] = Field(default_factory=set)
+    guess_marker_name: str = "paperless-gpt-auto-complete"
 
     @property
     def company_group_ids(self) -> set[int]:
@@ -178,6 +186,7 @@ class Doc:
         filename: Original file name.
         correspondent: Correspondent id.
         fields: Other custom fields as name -> value string.
+        guessed_source_tags: Origin tag ids that only paperless-gpt added, from the document history.
     """
 
     id: int
@@ -190,6 +199,7 @@ class Doc:
     filename: str = ""
     correspondent: int | None = None
     fields: dict[str, str] = field(default_factory=dict)
+    guessed_source_tags: set[int] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -740,6 +750,14 @@ def decide(doc: Doc, ctx: Ctx, apply_origin: bool = False, ifempty_only: bool = 
     d.remove_tags = (doc.tags & ctx.company_tag_ids) - want_tags
     if has_firma and ctx.private_tag_id is not None and ctx.private_tag_id in doc.tags:
         d.remove_tags.add(ctx.private_tag_id)
+    if ctx.strip_guessed_source:
+        guessed = (doc.tags & doc.guessed_source_tags & ctx.source_tag_ids) - extra_tags
+        if guessed:
+            d.remove_tags |= guessed
+            d.notes.append(
+                "origin tag guessed by paperless-gpt: "
+                + ",".join(sorted(ctx.tag_names.get(i, str(i)) for i in guessed))
+            )
 
     want_groups = {c.group_id for c in comps if c.group_id is not None}
     new = set(doc.view_groups)
@@ -850,6 +868,34 @@ def normalize(raw: DocumentObject, ctx: Ctx) -> Doc:
     )
 
 
+def guessed_source_tags(history: list[Any], ctx: Ctx) -> set[int]:
+    """Origin tags that paperless-gpt added and nobody else, from ``documents/<id>/history/``.
+
+    paperless-gpt adds its suggested tags in one change together with :attr:`Ctx.guess_marker_name`.
+    Any other addition (upload, UI, bulk edit) makes the tag legitimate.
+
+    Args:
+        history: Entries of the history endpoint.
+        ctx: Resolved context.
+
+    Returns:
+        Origin tag ids added only in marker changes.
+    """
+    ids = ctx.tag_ids
+    guessed: set[int] = set()
+    legit: set[int] = set()
+    for entry in history:
+        change = (entry.get("changes") or {}).get("tags") if isinstance(entry, dict) else None
+        if isinstance(change, dict) and change.get("operation") == "add":
+            names = [str(n) for n in change.get("objects") or []]
+            added = {ids[n] for n in names if n in ids} & ctx.source_tag_ids
+            (guessed if ctx.guess_marker_name in names else legit).update(added)
+        elif isinstance(change, list) and len(change) == 2:
+            before, after = ({int(i) for i in part or []} for part in change)
+            legit |= (after - before) & ctx.source_tag_ids
+    return guessed - legit
+
+
 def _select_options(f: CustomFieldObject) -> tuple[dict[str, str], dict[str, str]]:
     """Option maps of a select field.
 
@@ -913,6 +959,13 @@ def resolve(api: Api, cfg: HookConfig) -> Ctx:
             logger.warning(f"company '{comp.label}' is no option of field '{fn}'")
         ctx.companies[comp.label] = comp
     ctx.private_tag_id = tags.get(cfg.tags.private)
+    st = cfg.source_tags
+    ctx.strip_guessed_source = st.strip_guessed
+    ctx.source_tag_ids = {tags[n] for n in st.tags if n in tags}
+    ctx.guess_marker_name = st.guess_marker
+    for n in st.tags:
+        if n not in tags:
+            logger.warning(f"origin tag '{n}' does not exist")
     if any(r.match_owner is not None or r.set_owner is not None or r.set_ifempty_owner is not None for r in rules):
         users = list(api.get_all("users/", UserObject))
         ctx.user_names = {u.id: u.username for u in users}
@@ -1126,6 +1179,23 @@ class Hook:
             self.api.req("PATCH", f"documents/{d.doc_id}/", body=patch)
         logger.info(f"doc={d.doc_id} source={source} applied {line}{notes}")
 
+    def load_guessed_source_tags(self, doc: Doc, ctx: Ctx, min_tags: int = 1) -> None:
+        """Fill :attr:`Doc.guessed_source_tags` from the history when the document carries origin tags.
+
+        Args:
+            doc: Document, changed in place.
+            ctx: Resolved context.
+            min_tags: Read the history only with at least this many origin tags.
+        """
+        if not ctx.strip_guessed_source or len(doc.tags & ctx.source_tag_ids) < min_tags:
+            return
+        try:
+            history = self.api.req("GET", f"documents/{doc.id}/history/")
+        except PaperlessError as e:
+            logger.warning(f"doc={doc.id} history not readable, origin tags kept: {e}")
+            return
+        doc.guessed_source_tags = guessed_source_tags(history if isinstance(history, list) else [], ctx)
+
     def process_doc(self, doc_id: int, source: str, origin: bool) -> Decision:
         """Decide and apply for one document.
 
@@ -1140,7 +1210,9 @@ class Hook:
         with self.lock:
             ctx = self.get_ctx()
             raw = self.fetch(doc_id)
-            d = decide(normalize(raw, ctx), ctx, apply_origin=origin)
+            doc = normalize(raw, ctx)
+            self.load_guessed_source_tags(doc, ctx)
+            d = decide(doc, ctx, apply_origin=origin)
             self.apply(d, ctx, source)
         self.notify(source, raw, d, origin)
         return d
@@ -1169,6 +1241,7 @@ class Hook:
             stats.docs += 1
             try:
                 doc = normalize(raw, ctx)
+                self.load_guessed_source_tags(doc, ctx, min_tags=2)
                 origin = mode != "off" and bool(doc.added and now - doc.added <= window)
                 d = decide(doc, ctx, apply_origin=origin, ifempty_only=mode == "set_ifempty")
                 if not d.noop:

@@ -14,6 +14,17 @@ private = "Private"   # removed as soon as a company is set
 # Company TAGS are always cleaned up (stray tags without a company are removed).
 strip_groups_without_company = true
 
+# Origin tags guessed by paperless-gpt: removed when the history only shows them added together with guess_marker.
+# Example, mail document:
+#   System:        + Source: Mail                                   (upload)
+#   paperless-gpt: + paperless-gpt-auto-complete, Source: Scan, ACME
+#   -> "Source: Scan" is removed, "Source: Mail" stays.
+# A tag also added by an upload, in the UI or by a bulk edit always stays.
+[source_tags]
+strip_guessed = true
+tags          = ["Source: Mail", "Source: Scan"]
+guess_marker  = "paperless-gpt-auto-complete"
+
 [sweep]
 interval_seconds   = 600            # incremental every 10 minutes
 buffer_seconds     = 120            # overlap on "last run"

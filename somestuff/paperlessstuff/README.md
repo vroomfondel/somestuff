@@ -328,6 +328,11 @@ private = "Private"
 [behavior]
 strip_groups_without_company = true   # also drop company groups from documents without a company
 
+[source_tags]
+strip_guessed = true                  # drop origin tags that only paperless-gpt added (default false)
+tags          = ["Source: Mail", "Source: Scan"]
+guess_marker  = "paperless-gpt-auto-complete"   # added by paperless-gpt in the same change as its suggestions
+
 [sweep]
 interval_seconds   = 600             # incremental sweep (modified > last run)
 buffer_seconds     = 120
@@ -368,6 +373,23 @@ The old keys `set_firma`, `set_firma2`, `owner_only_if_unowned` and `resolve_plu
 Regexes are searched case-insensitively (`match_recipient` and routes match the whole value). IDs of
 fields, options, tags, groups and users are resolved by name at runtime and cached for five minutes.
 A company whose group or tag does not exist is logged and ignored.
+
+### Guessed origin tags: `[source_tags]`
+
+paperless-gpt picks its tags from every tag in Paperless, origin tags included. With `strip_guessed = true` the
+hook reads the document history and removes an origin tag that was only ever added in a change that also adds
+`guess_marker`. Example, a mail document:
+
+```
+System          + Source: Mail                                         (upload)
+paperless-gpt   + paperless-gpt-auto-complete, Source: Scan, ACME      (suggestions)
+hook            - Source: Scan                                         (guessed origin tag)
+                - ACME                                                 (company tag without a company)
+```
+
+`Source: Mail` stays, and so does any origin tag that was also added by an upload, in the UI or by a bulk edit.
+The webhook reads the history whenever a document carries an origin tag; the sweep only from two origin tags on,
+so a full sweep does not fetch the history of every document. A history that cannot be read keeps all tags.
 
 ## jira2paperless
 

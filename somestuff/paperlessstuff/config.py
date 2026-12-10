@@ -100,6 +100,20 @@ class BehaviorConfig(_Strict):
     )
 
 
+class SourceTagsConfig(_Strict):
+    """Origin tags that only the uploader may set.
+
+    Attributes:
+        strip_guessed: Remove origin tags that the history shows as added together with ``guess_marker``.
+        tags: Names of the origin tags.
+        guess_marker: Tag that paperless-gpt adds in the same change as its suggested tags.
+    """
+
+    strip_guessed: bool = False
+    tags: list[str] = Field(default_factory=list)
+    guess_marker: str = "paperless-gpt-auto-complete"
+
+
 class SweepConfig(_Strict):
     """Periodic sweep.
 
@@ -520,6 +534,7 @@ class HookConfig(_Strict):
         fields: Company field names.
         tags: Special tags.
         behavior: Decision switches.
+        source_tags: Origin tags and the removal of guessed ones.
         sweep: Sweep timing.
         companies: Company mapping.
         origin: Origin rules, first match wins.
@@ -530,6 +545,7 @@ class HookConfig(_Strict):
     fields: FieldsConfig = Field(default_factory=FieldsConfig)
     tags: TagsConfig = Field(default_factory=TagsConfig)
     behavior: BehaviorConfig = Field(default_factory=BehaviorConfig)
+    source_tags: SourceTagsConfig = Field(default_factory=SourceTagsConfig)
     sweep: SweepConfig = Field(default_factory=SweepConfig)
     companies: list[CompanyConfig] = Field(default_factory=list)
     origin: list[OriginRule] = Field(default_factory=list)

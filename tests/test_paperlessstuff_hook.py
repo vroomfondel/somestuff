@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from somestuff.paperlessstuff.hook import Company, Ctx, Doc, decide
+from somestuff.paperlessstuff.hook import Company, Ctx, Doc, decide, guessed_source_tags
 
 F1, F2 = 4, 6
 OPT = {"ACME": "oX", "UMBRELLA-CORP": "oK", "hooli": "oE"}
@@ -202,3 +202,62 @@ def test_unbekannte_option_wird_notiert() -> None:
     d = decide(doc(tags={12}), ctx, apply_origin=True)
     assert d.set_fields == {}
     assert any("GIBTSNICHT" in n for n in d.notes)
+
+
+SRC = {30: "Quelle: Scan", 31: "Quelle: Mail", 32: "Scan-Archiv", 33: "paperless-gpt-auto-complete"}
+
+
+def src_ctx(**kw: Any) -> Ctx:
+    ctx = make_ctx(**{"strip_guessed_source": True, "source_tag_ids": {30, 31, 32}, **kw})
+    ctx.tag_names = {**TAGS, **SRC}
+    return ctx
+
+
+def add(*names: str, actor: str | None = "ht") -> dict[str, Any]:
+    return {
+        "actor": {"username": actor} if actor else None,
+        "changes": {"tags": {"type": "m2m", "operation": "add", "objects": list(names)}},
+    }
+
+
+def test_guessed_source_tags_from_gpt_change() -> None:
+    history = [
+        add("paperless-gpt-auto-complete", "Quelle: Scan", "ACME"),
+        add("Scan-Archiv", actor=None),
+    ]
+    assert guessed_source_tags(history, src_ctx()) == {30}
+
+
+def test_guessed_source_tag_also_set_elsewhere_is_kept() -> None:
+    history = [
+        add("paperless-gpt-auto-complete", "Quelle: Mail"),
+        {"changes": {"tags": [[2], [2, 31]]}},
+        add("Quelle: Scan", actor=None),
+        add("paperless-gpt-auto-complete", "Quelle: Scan"),
+    ]
+    assert guessed_source_tags(history, src_ctx()) == set()
+
+
+def test_guessed_source_tags_ignores_deletes_and_other_fields() -> None:
+    history = [
+        {"changes": {"tags": {"type": "m2m", "operation": "delete", "objects": ["Quelle: Scan"]}}},
+        {"changes": {"content": ["a", "b"]}},
+        {"changes": None},
+    ]
+    assert guessed_source_tags(history, src_ctx()) == set()
+
+
+def test_decide_strips_guessed_source_tag() -> None:
+    d = decide(doc(tags={30, 32, 33}, guessed_source_tags={30}), src_ctx())
+    assert d.remove_tags == {30}
+    assert any("Quelle: Scan" in n for n in d.notes)
+
+
+def test_decide_keeps_guessed_source_tag_when_disabled() -> None:
+    d = decide(doc(tags={30, 32}, guessed_source_tags={30}), src_ctx(strip_guessed_source=False))
+    assert d.noop
+
+
+def test_decide_ignores_guess_for_non_source_tag() -> None:
+    d = decide(doc(tags={11, 32}, guessed_source_tags={11}), src_ctx())
+    assert d.noop
