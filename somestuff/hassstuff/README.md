@@ -42,11 +42,21 @@ Both `*.local.txt` files are searched in the current directory and every parent 
 | `script list\|get\|put\|delete`                         | REST      | UI scripts, as above                                       |
 | `trace list [REF]` / `trace get REF [RUN_ID]`           | REST + WS | Run traces, without `RUN_ID` the latest run                |
 | `dashboard list\|get [URL_PATH]\|save FILE [URL_PATH]`  | WS        | Lovelace dashboards in storage mode                        |
-| `pipeline list\|set [PIPELINE] [--agent-platform P] …`  | WS        | Assist pipelines, `set` prints one JSON line               |
+| `pipeline list\|set [PIPELINE] [--agent-platform P] …`  | WS        | Assist pipelines: agent, language, STT, TTS, voice         |
 | `subentry list\|set DOMAIN [k=v …] [--type T]`          | REST + WS | Subentries, `set` runs the reconfigure flow                |
 | `ws TYPE [k=v …] [--data JSON]`                         | WS        | Any WebSocket command                                      |
 
 `k=v` values are parsed as JSON where possible (`max=300`, `options='["a","b"]'`), otherwise as text.
+
+`pipeline set` and `subentry set` print one JSON line, also on failure: `{"error": "…", "changed": …}` with exit
+code 1 (2 for bad options), the message repeated on stderr. A failing `subentry set` adds `flow` with the subentry,
+the step and the `reason`/`errors` Home Assistant returned. It retries for `--wait` seconds (default 60) while the
+entry is not loaded, the integration reports `api_error`/`cannot_connect`/`timeout_connect`, the flow vanished, or
+Home Assistant answers with HTTP 5xx or is unreachable.
+
+`pipeline set` changes only the given fields and checks STT/TTS languages against the engine first. `--stt-platform`
+and `--tts-platform` pick the single `stt.*`/`tts.*` entity of an integration. Without `--tts-voice` the current voice
+is kept if the engine still offers it, otherwise the engine's first voice for the language is used.
 
 `REF` for automations/scripts: entity ID (`automation.foo`) **or** config ID. The config ID of an automation
 is its `id` attribute, not the part after `automation.`; `automation list` shows both.
@@ -64,6 +74,9 @@ hass-api entity-update sensor.foo --area Kitchen --name "Kitchen temperature"
 hass-api call logger.set_level homeassistant.components.mqtt=debug
 hass-api dashboard get my-dashboard --yaml > /tmp/d.yaml
 hass-api dashboard save /tmp/d.yaml my-dashboard --dry-run
+hass-api pipeline set --agent-platform anthropic --language de --prefer-local-intents \
+  --stt-platform wyoming --stt-language de --tts-platform wyoming --tts-language de --check
+hass-api subentry set anthropic --type conversation max_tokens=16384 --wait 120
 hass-api ws config/label_registry/list
 ```
 

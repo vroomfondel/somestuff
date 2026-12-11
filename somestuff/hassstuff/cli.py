@@ -10,11 +10,15 @@ import difflib
 import fnmatch
 import json
 import time
+from collections.abc import Callable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 from typing import Final
 from typing import Literal
+from typing import NoReturn
 
 import httpx
 import typer
@@ -25,6 +29,7 @@ from somestuff.hassstuff.client import FALLBACK_URL
 from somestuff.hassstuff.client import TOKEN_FILE_NAME
 from somestuff.hassstuff.client import URL_FILE_NAME
 from somestuff.hassstuff.client import HassConfig
+from somestuff.hassstuff.client import HassConnectionError
 from somestuff.hassstuff.client import HassError
 from somestuff.hassstuff.client import HassRest
 from somestuff.hassstuff.client import HassWebSocket
@@ -298,6 +303,58 @@ def _as_objects(value: JsonValue) -> list[JsonObject]:
     if not isinstance(value, list):
         raise HassError(f"expected a list, got {type(value).__name__}")
     return [item for item in value if isinstance(item, dict)]
+
+
+def _error_message(err: BaseException) -> str:
+    """Render an error for the user.
+
+    Args:
+        err: Any exception.
+
+    Returns:
+        The message of a :class:`HassError`, else ``Type: message``.
+    """
+    return str(err) if isinstance(err, HassError) else f"{type(err).__name__}: {err}"
+
+
+def _fail(message: str, code: int, progress: JsonObject, err: BaseException | None = None) -> NoReturn:
+    """Print one JSON error line on stdout and the message on stderr, then exit.
+
+    Args:
+        message: Error text.
+        code: Exit code.
+        progress: Fields describing what was done so far, e.g. ``changed``.
+        err: The cause; a :class:`FlowError` adds its flow state.
+
+    Raises:
+        typer.Exit: Always, with ``code``.
+    """
+    payload: JsonObject = {"error": message, **progress}
+    if isinstance(err, FlowError):
+        payload["flow"] = err.state
+    typer.echo(json.dumps(payload))
+    typer.echo(f"error: {message}", err=True)
+    raise typer.Exit(code)
+
+
+@contextmanager
+def _json_errors(progress: JsonObject) -> Iterator[None]:
+    """Turn every error of the block into :func:`_fail` output.
+
+    Args:
+        progress: Mutable progress fields, read when the error happens.
+
+    Yields:
+        Nothing.
+    """
+    try:
+        yield
+    except (typer.Exit, typer.Abort):
+        raise
+    except typer.BadParameter as err:
+        _fail(err.message, err.exit_code, progress, err)
+    except Exception as err:
+        _fail(_error_message(err), 1, progress, err)
 
 
 def _s(value: JsonValue) -> str:
@@ -1148,27 +1205,148 @@ def _pipeline(listing: JsonObject, ref: str | None) -> JsonObject:
     raise typer.BadParameter(f"no pipeline {wanted}")
 
 
-def _platform_agent(conn: HassWebSocket, platform: str) -> str:
-    """Find the conversation entity of an integration.
+def _platform_entities(conn: HassWebSocket, platform: str, domain: str) -> list[str]:
+    """Find the enabled entities of an integration in one entity domain.
 
     Args:
         conn: Open WebSocket connection.
-        platform: Integration domain, e.g. ``anthropic``.
+        platform: Integration domain, e.g. ``anthropic`` or ``wyoming``.
+        domain: Entity domain, e.g. ``conversation``, ``stt``, ``tts``.
 
     Returns:
-        The first enabled ``conversation.*`` entity of that platform.
+        Sorted entity IDs.
 
     Raises:
         HassError: If the platform has none.
     """
-    agents = sorted(
+    found = sorted(
         e["entity_id"]
         for e in conn.entity_registry()
-        if e.get("platform") == platform and e["entity_id"].startswith("conversation.") and not e.get("disabled_by")
+        if e.get("platform") == platform and e["entity_id"].startswith(f"{domain}.") and not e.get("disabled_by")
     )
-    if not agents:
-        raise HassError(f"no conversation entity of platform {platform}")
-    return agents[0]
+    if not found:
+        raise HassError(f"no {domain} entity of platform {platform}")
+    return found
+
+
+def _platform_engine(conn: HassWebSocket, platform: str, domain: str) -> str:
+    """Find the single STT or TTS entity of an integration.
+
+    Args:
+        conn: Open WebSocket connection.
+        platform: Integration domain.
+        domain: ``stt`` or ``tts``.
+
+    Returns:
+        The entity ID.
+
+    Raises:
+        HassError: If the platform has none or several.
+    """
+    found = _platform_entities(conn, platform, domain)
+    if len(found) > 1:
+        raise HassError(f"several {domain} entities of platform {platform}: {', '.join(found)}; use --{domain}")
+    return found[0]
+
+
+def _check_language(conn: HassWebSocket, domain: str, engine: str, language: str) -> None:
+    """Make sure an STT or TTS engine supports a language.
+
+    Args:
+        conn: Open WebSocket connection.
+        domain: ``stt`` or ``tts``.
+        engine: Engine ID.
+        language: Language code as stored in the pipeline.
+
+    Raises:
+        HassError: If the engine is unknown or lacks the language.
+    """
+    listing = conn.call_object(f"{domain}/engine/list", language=language)
+    for provider in _as_objects(listing.get("providers")):
+        if provider.get("engine_id") != engine:
+            continue
+        supported = provider.get("supported_languages")
+        matching = [str(code) for code in supported] if isinstance(supported, list) else []
+        if language in matching:
+            return
+        hint = f" (close matches: {', '.join(matching)})" if matching else ""
+        raise HassError(f"{engine} does not support language {language}{hint}")
+    raise HassError(f"no {domain} engine {engine}")
+
+
+def _pick_voice(conn: HassWebSocket, engine: str, language: str, wanted: str | None, current: JsonValue) -> str | None:
+    """Choose the TTS voice: the requested one, else the current one if still offered, else the first.
+
+    Args:
+        conn: Open WebSocket connection.
+        engine: TTS engine ID.
+        language: TTS language.
+        wanted: Voice ID or name from ``--tts-voice``.
+        current: Voice stored in the pipeline.
+
+    Returns:
+        The voice ID, ``None`` if the engine offers no voices and none was requested.
+
+    Raises:
+        HassError: If the requested voice is not offered.
+    """
+    answer = conn.call_object("tts/engine/voices", engine_id=engine, language=language)
+    voices = _as_objects(answer.get("voices") or [])
+    if wanted is not None:
+        for voice in voices:
+            if wanted in (voice.get("voice_id"), voice.get("name")):
+                return str(voice["voice_id"])
+        offered = ", ".join(str(v.get("name") or v.get("voice_id")) for v in voices) or "none"
+        raise HassError(f"{engine} has no voice {wanted} for {language}; offered: {offered}")
+    ids = [str(v["voice_id"]) for v in voices if "voice_id" in v]
+    if current in ids:
+        return str(current)
+    return ids[0] if ids else None
+
+
+def _engine_settings(
+    conn: HassWebSocket,
+    pipeline: JsonObject,
+    desired: JsonObject,
+    domain: str,
+    engine: str | None,
+    platform: str | None,
+    language: str | None,
+) -> None:
+    """Add engine and language of one stage (``stt`` or ``tts``) to ``desired``, checked against the engine.
+
+    Args:
+        conn: Open WebSocket connection.
+        pipeline: Current pipeline.
+        desired: Fields to change; updated in place.
+        domain: ``stt`` or ``tts``.
+        engine: Engine ID from ``--stt``/``--tts``.
+        platform: Integration from ``--stt-platform``/``--tts-platform``.
+        language: Language from ``--stt-language``/``--tts-language``.
+
+    Raises:
+        typer.BadParameter: For conflicting options or a language without engine.
+        HassError: If the engine is missing or lacks the language.
+    """
+    if engine and platform:
+        raise typer.BadParameter(f"--{domain} and --{domain}-platform are exclusive")
+    if not (engine or platform or language):
+        return
+    if engine or platform:
+        desired[f"{domain}_engine"] = engine or _platform_engine(conn, str(platform), domain)
+    effective_engine = desired.get(f"{domain}_engine", pipeline.get(f"{domain}_engine"))
+    if not effective_engine:
+        raise typer.BadParameter(f"--{domain}-language needs an {domain.upper()} engine")
+    effective_language = (
+        language
+        or pipeline.get(f"{domain}_language")
+        or desired.get("conversation_language")
+        or pipeline.get("language")
+    )
+    if not effective_language:
+        raise typer.BadParameter(f"--{domain}-language is required")
+    _check_language(conn, domain, str(effective_engine), str(effective_language))
+    desired[f"{domain}_language"] = effective_language
 
 
 @pipeline_app.command("list")
@@ -1198,9 +1376,23 @@ def pipeline_set(
         bool | None,
         typer.Option("--prefer-local-intents/--no-prefer-local-intents", help="Try local intents before the agent."),
     ] = None,
+    stt: Annotated[str | None, typer.Option(help="Speech-to-text entity, e.g. stt.faster_whisper.")] = None,
+    stt_platform: Annotated[
+        str | None, typer.Option(help="Use the single stt.* entity of this integration, e.g. wyoming.")
+    ] = None,
+    stt_language: Annotated[str | None, typer.Option(help="Speech-to-text language.")] = None,
+    tts: Annotated[str | None, typer.Option(help="Text-to-speech entity, e.g. tts.piper.")] = None,
+    tts_platform: Annotated[
+        str | None, typer.Option(help="Use the single tts.* entity of this integration, e.g. wyoming.")
+    ] = None,
+    tts_language: Annotated[str | None, typer.Option(help="Text-to-speech language.")] = None,
+    tts_voice: Annotated[
+        str | None,
+        typer.Option(help="Voice ID or name; default: the current voice if offered, else the engine's first."),
+    ] = None,
     check: Annotated[bool, typer.Option("--check", help="Only report whether something would change.")] = False,
 ) -> None:
-    """Set conversation agent, language and local intents of a pipeline; prints one JSON line.
+    """Set agent, language, local intents, STT and TTS of a pipeline; prints one JSON line, also on errors.
 
     Args:
         ctx: Typer context.
@@ -1209,35 +1401,153 @@ def pipeline_set(
         agent_platform: Integration whose conversation entity becomes the agent.
         language: Conversation language.
         prefer_local_intents: Handle local intents first.
+        stt: Speech-to-text entity.
+        stt_platform: Integration whose stt entity is used.
+        stt_language: Speech-to-text language.
+        tts: Text-to-speech entity.
+        tts_platform: Integration whose tts entity is used.
+        tts_language: Text-to-speech language.
+        tts_voice: Voice ID or name.
         check: Do not save.
 
     Raises:
         typer.BadParameter: For conflicting or missing options.
     """
-    if agent and agent_platform:
-        raise typer.BadParameter("--agent and --agent-platform are exclusive")
-    with HassWebSocket(_cfg(ctx)) as conn:
-        pipeline = _pipeline(conn.call_object("assist_pipeline/pipeline/list"), pipeline_ref)
-        desired: JsonObject = {}
-        if agent or agent_platform:
-            desired["conversation_engine"] = agent or _platform_agent(conn, str(agent_platform))
-        if language is not None:
-            desired["conversation_language"] = language
-        if prefer_local_intents is not None:
-            desired["prefer_local_intents"] = prefer_local_intents
-        if not desired:
-            raise typer.BadParameter("nothing to change")
-        changed = any(pipeline.get(k) != v for k, v in desired.items())
-        if changed and not check:
-            update = {k: v for k, v in pipeline.items() if k != "id"} | desired
-            conn.call("assist_pipeline/pipeline/update", pipeline_id=pipeline["id"], **update)
-    result = {"changed": changed, "pipeline": pipeline.get("name")}
-    if "conversation_engine" in desired:
-        result["agent"] = desired["conversation_engine"]
+    progress: JsonObject = {"changed": False}
+    with _json_errors(progress):
+        if agent and agent_platform:
+            raise typer.BadParameter("--agent and --agent-platform are exclusive")
+        with HassWebSocket(_cfg(ctx)) as conn:
+            pipeline = _pipeline(conn.call_object("assist_pipeline/pipeline/list"), pipeline_ref)
+            progress["pipeline"] = pipeline.get("name")
+            desired: JsonObject = {}
+            if agent or agent_platform:
+                desired["conversation_engine"] = (
+                    agent or _platform_entities(conn, str(agent_platform), "conversation")[0]
+                )
+            if language is not None:
+                desired["conversation_language"] = language
+            if prefer_local_intents is not None:
+                desired["prefer_local_intents"] = prefer_local_intents
+            _engine_settings(conn, pipeline, desired, "stt", stt, stt_platform, stt_language)
+            _engine_settings(conn, pipeline, desired, "tts", tts, tts_platform, tts_language)
+            if tts_voice is not None or "tts_engine" in desired or "tts_language" in desired:
+                engine = desired.get("tts_engine", pipeline.get("tts_engine"))
+                if not engine:
+                    raise typer.BadParameter("--tts-voice needs a TTS engine")
+                voice_language = desired.get("tts_language", pipeline.get("tts_language"))
+                if not voice_language:
+                    raise typer.BadParameter("--tts-language is required")
+                desired["tts_voice"] = _pick_voice(
+                    conn, str(engine), str(voice_language), tts_voice, pipeline.get("tts_voice")
+                )
+            if not desired:
+                raise typer.BadParameter("nothing to change")
+            changed = any(pipeline.get(k) != v for k, v in desired.items())
+            if changed and not check:
+                update = {k: v for k, v in pipeline.items() if k != "id"} | desired
+                conn.call("assist_pipeline/pipeline/update", pipeline_id=pipeline["id"], **update)
+    result: JsonObject = {"changed": changed, "pipeline": pipeline.get("name")}
+    for key, field in (("agent", "conversation_engine"), ("stt", "stt_engine"), ("tts", "tts_engine")):
+        if field in desired:
+            result[key] = desired[field]
+    if "tts_voice" in desired:
+        result["voice"] = desired["tts_voice"]
     typer.echo(json.dumps(result))
 
 
 SUBENTRY_FLOW: Final = "/config/config_entries/subentries/flow"
+TRANSIENT_REASONS: Final = frozenset({"entry_not_loaded"})
+TRANSIENT_FORM_ERRORS: Final = frozenset({"api_error", "cannot_connect", "timeout_connect"})
+RETRY_PAUSE: Final = 2.0
+
+
+class FlowError(HassError):
+    """Raised when a reconfigure flow fails; carries the flow state for the JSON error line.
+
+    Attributes:
+        state: Subentry, step, flow type, ``reason`` and ``errors`` of the failing answer.
+        transient: Whether a retry may succeed.
+    """
+
+    def __init__(self, message: str, state: JsonObject, *, transient: bool, status_code: int | None = None) -> None:
+        """Store message, state and retry hint.
+
+        Args:
+            message: Error text.
+            state: Flow state at the failure.
+            transient: Whether a retry may succeed.
+            status_code: HTTP status, if a request failed.
+        """
+        super().__init__(message, status_code)
+        self.state = state
+        self.transient = transient
+
+
+def _transient(err: BaseException) -> bool:
+    """Whether an error may go away on its own, e.g. while Home Assistant reloads an integration.
+
+    Args:
+        err: The error.
+
+    Returns:
+        ``True`` for transient flow results, HTTP 5xx, transport and connection errors.
+    """
+    if isinstance(err, FlowError):
+        return err.transient
+    if isinstance(err, HassError) and err.status_code is not None:
+        return err.status_code >= 500
+    return isinstance(err, (httpx.TransportError, HassConnectionError, OSError))
+
+
+def _retry[T](deadline: float, action: Callable[[], T], progress: JsonObject) -> T:
+    """Run ``action`` until it succeeds, a non-transient error occurs or the deadline passes.
+
+    Args:
+        deadline: ``time.monotonic()`` value after which no retry starts.
+        action: The work.
+        progress: Receives ``attempts`` once a retry happened.
+
+    Returns:
+        The result of ``action``.
+    """
+    attempt = 1
+    while True:
+        try:
+            return action()
+        except Exception as err:
+            if not _transient(err) or time.monotonic() + RETRY_PAUSE > deadline:
+                raise
+            typer.echo(f"retrying after: {_error_message(err)}", err=True)
+        attempt += 1
+        progress["attempts"] = attempt
+        time.sleep(RETRY_PAUSE)
+
+
+def _flow_error(title: str, step: str, result: JsonObject, message: str | None = None) -> FlowError:
+    """Build the error for a flow answer that is neither the next form nor success.
+
+    Args:
+        title: Subentry title.
+        step: Step the answer belongs to.
+        result: Flow answer.
+        message: Text instead of the one derived from ``result``.
+
+    Returns:
+        The error.
+    """
+    errors = result.get("errors")
+    reason = result.get("reason")
+    state: JsonObject = {"subentry": title, "step": result.get("step_id") or step, "type": result.get("type")}
+    if reason is not None:
+        state["reason"] = reason
+    if errors:
+        state["errors"] = errors
+    transient = reason in TRANSIENT_REASONS or (
+        isinstance(errors, dict) and set(map(str, errors.values())) <= TRANSIENT_FORM_ERRORS
+    )
+    text = message or f"{errors or reason or result.get('type')}"
+    return FlowError(f"{title} (step {state['step']}): {text}", state, transient=transient)
 
 
 def _config_entry(rest: HassRest, domain: str, entry_id: str | None) -> JsonObject:
@@ -1282,7 +1592,7 @@ def _form_values(form: JsonObject) -> JsonObject:
 
 
 def _reconfigure_subentry(
-    rest: HassRest, entry_id: str, subentry: JsonObject, desired: JsonObject, check: bool, wait: float
+    rest: HassRest, entry_id: str, subentry: JsonObject, desired: JsonObject, check: bool
 ) -> bool:
     """Walk the reconfigure flow of one subentry and save it only if a value differs.
 
@@ -1292,28 +1602,26 @@ def _reconfigure_subentry(
         subentry: Entry of ``config_entries/subentries/list``.
         desired: Field values to set; each must appear in some step.
         check: Never save.
-        wait: Seconds to retry while the entry is not loaded.
 
     Returns:
         Whether a value differs.
 
     Raises:
-        HassError: If the flow fails or no step offers a requested field.
+        FlowError: If the flow or one of its requests fails, or no step offers a requested field.
     """
-    title = subentry.get("title")
+    title = str(subentry.get("title"))
     start: JsonObject = {"handler": [entry_id, subentry["subentry_type"]], "subentry_id": subentry["subentry_id"]}
-    deadline = time.monotonic() + wait
-    form = rest.post_object(SUBENTRY_FLOW, start)
-    while form.get("reason") == "entry_not_loaded" and time.monotonic() < deadline:
-        time.sleep(2)
-        form = rest.post_object(SUBENTRY_FLOW, start)
-    flow_id = form.get("flow_id")
+    step = "start"
+    flow_id: JsonValue = None
     pending = dict(desired)
     differs = False
     try:
+        form = rest.post_object(SUBENTRY_FLOW, start)
         while True:
             if form.get("type") != "form" or form.get("errors"):
-                raise HassError(f"{title}: {form.get('errors') or form.get('reason') or form.get('type')}")
+                raise _flow_error(title, step, form)
+            flow_id = form.get("flow_id")
+            step = str(form.get("step_id"))
             current = _form_values(form)
             step_input: JsonObject = {k: v for k, v in current.items() if v is not None}
             for key in [k for k in pending if k in current]:
@@ -1322,24 +1630,31 @@ def _reconfigure_subentry(
             if not pending and (not differs or check):
                 return differs
             if check and form.get("last_step"):
-                raise HassError(f"{title}: no step offers {sorted(pending)}")
+                raise _flow_error(title, step, form, f"no step offers {sorted(pending)}")
             result = rest.post_object(f"{SUBENTRY_FLOW}/{flow_id}", step_input)
             if result.get("type") == "form" and not result.get("errors"):
                 form = result
                 continue
             if result.get("type") == "form":
-                raise HassError(f"{title}: {result['errors']}")
+                raise _flow_error(title, step, result)
             flow_id = None
             if pending:
-                raise HassError(f"{title}: no step offers {sorted(pending)}")
+                raise _flow_error(title, step, result, f"no step offers {sorted(pending)}")
             if result.get("type") == "abort" and result.get("reason") == "reconfigure_successful":
                 return differs
-            raise HassError(f"{title}: {result.get('reason') or result.get('type')}")
+            raise _flow_error(title, step, result)
+    except FlowError:
+        raise
+    except (HassError, httpx.HTTPError) as err:
+        status = err.status_code if isinstance(err, HassError) else None
+        transient = _transient(err) or (status == 404 and flow_id is not None)
+        state: JsonObject = {"subentry": title, "step": step, "status": status}
+        raise FlowError(f"{title} (step {step}): {_error_message(err)}", state, transient=transient) from err
     finally:
         if flow_id is not None:
             try:
                 rest.delete(f"{SUBENTRY_FLOW}/{flow_id}")
-            except HassError:
+            except (HassError, httpx.HTTPError):
                 pass
 
 
@@ -1374,10 +1689,13 @@ def subentry_set(
         list[str] | None, typer.Option("--type", help="Only subentries of this type; repeatable.")
     ] = None,
     entry: Annotated[str | None, typer.Option(help="Config entry ID, if the domain has several.")] = None,
-    wait: Annotated[float, typer.Option(help="Seconds to wait for the entry to load.")] = 60.0,
+    wait: Annotated[
+        float,
+        typer.Option(help="Seconds to retry transient failures: entry not loaded, API errors, HTTP 5xx, connection."),
+    ] = 60.0,
     check: Annotated[bool, typer.Option("--check", help="Only report which subentries would change.")] = False,
 ) -> None:
-    """Set fields of every subentry via its reconfigure flow; prints one JSON line.
+    """Set fields of every subentry via its reconfigure flow; prints one JSON line, also on errors.
 
     Args:
         ctx: Typer context.
@@ -1386,25 +1704,32 @@ def subentry_set(
         data: Fields as JSON.
         subentry_type: Subentry types to touch.
         entry: Config entry ID.
-        wait: Retry window while the entry is not loaded.
+        wait: Retry window for transient failures.
         check: Do not save.
 
     Raises:
         typer.BadParameter: Without fields.
     """
-    desired = _parse_kv(kv, data)
-    if not desired:
-        raise typer.BadParameter("nothing to change")
-    with HassRest(_cfg(ctx)) as rest:
-        entry_id = str(_config_entry(rest, domain, entry)["entry_id"])
-        with HassWebSocket(_cfg(ctx)) as conn:
-            subentries = conn.call_list("config_entries/subentries/list", entry_id=entry_id)
-        changed = [
-            s.get("title")
-            for s in subentries
-            if (not subentry_type or s.get("subentry_type") in subentry_type)
-            and _reconfigure_subentry(rest, entry_id, s, desired, check, wait)
-        ]
+    changed: list[JsonValue] = []
+    progress: JsonObject = {"changed": changed}
+    with _json_errors(progress):
+        desired = _parse_kv(kv, data)
+        if not desired:
+            raise typer.BadParameter("nothing to change")
+        deadline = time.monotonic() + wait
+        with HassRest(_cfg(ctx)) as rest:
+
+            def lookup() -> tuple[str, list[JsonObject]]:
+                entry_id = str(_config_entry(rest, domain, entry)["entry_id"])
+                with HassWebSocket(_cfg(ctx)) as conn:
+                    return entry_id, conn.call_list("config_entries/subentries/list", entry_id=entry_id)
+
+            entry_id, subentries = _retry(deadline, lookup, progress)
+            for subentry in subentries:
+                if subentry_type and subentry.get("subentry_type") not in subentry_type:
+                    continue
+                if _retry(deadline, lambda: _reconfigure_subentry(rest, entry_id, subentry, desired, check), progress):
+                    changed.append(subentry.get("title"))
     typer.echo(json.dumps({"changed": changed}))
 
 
@@ -1413,8 +1738,7 @@ def run() -> None:
     try:
         app()
     except (HassError, httpx.HTTPError, WebSocketException, OSError) as err:
-        message = str(err) if isinstance(err, HassError) else f"{type(err).__name__}: {err}"
-        typer.echo(f"error: {message}", err=True)
+        typer.echo(f"error: {_error_message(err)}", err=True)
         raise SystemExit(1) from err
 
 

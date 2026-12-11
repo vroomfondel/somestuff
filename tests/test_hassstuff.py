@@ -1048,8 +1048,147 @@ def test_pipeline_set_rejects(isolated: Path, monkeypatch: pytest.MonkeyPatch, a
 def test_pipeline_set_platform_without_agent(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _pipeline_conn(monkeypatch, PIPELINES, ENTITIES)
     result = CliRunner().invoke(cli.app, ["--token", "secret", "pipeline", "set", "--agent-platform", "openai"])
-    assert isinstance(result.exception, HassError)
-    assert "no conversation entity of platform openai" in str(result.exception)
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == {
+        "error": "no conversation entity of platform openai",
+        "changed": False,
+        "pipeline": "Home Assistant",
+    }
+    assert result.stderr == "error: no conversation entity of platform openai\n"
+
+
+VOICE_ENTITIES = [
+    *ENTITIES,
+    {"entity_id": "stt.faster_whisper", "platform": "wyoming"},
+    {"entity_id": "tts.sipstuff", "platform": "wyoming"},
+    {"entity_id": "wake_word.openwakeword", "platform": "wyoming"},
+]
+STT_ENGINES = {"providers": [{"engine_id": "stt.faster_whisper", "supported_languages": ["de"]}]}
+TTS_ENGINES = {"providers": [{"engine_id": "tts.sipstuff", "supported_languages": ["de"]}]}
+VOICES = {"voices": [{"voice_id": "anton", "name": "Anton"}, {"voice_id": "berta", "name": "Berta"}]}
+VOICE_ARGS = ["--stt-platform", "wyoming", "--stt-language", "de", "--tts-platform", "wyoming", "--tts-language", "de"]
+
+
+def _sent(conn: FakeConnection, msg_type: str) -> list[dict[str, object]]:
+    return [f for f in conn.sent if f.get("type") == msg_type]
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_pipeline_set_stt_tts_by_platform(isolated: Path, monkeypatch: pytest.MonkeyPatch, check: bool) -> None:
+    answers = [PIPELINES, VOICE_ENTITIES, VOICE_ENTITIES, STT_ENGINES, VOICE_ENTITIES, TTS_ENGINES, VOICES, None]
+    conn = _pipeline_conn(monkeypatch, *answers)
+    args = ["--agent-platform", "anthropic", "--language", "de", "--prefer-local-intents", *VOICE_ARGS]
+    out = _pipeline_set(*args, *(["--check"] if check else []))
+    assert out == {
+        "changed": True,
+        "pipeline": "Home Assistant",
+        "agent": "conversation.claude",
+        "stt": "stt.faster_whisper",
+        "tts": "tts.sipstuff",
+        "voice": "anton",
+    }
+    assert _sent(conn, "stt/engine/list")[0]["language"] == "de"
+    assert _sent(conn, "tts/engine/voices")[0] | {"id": 0} == {
+        "id": 0,
+        "type": "tts/engine/voices",
+        "engine_id": "tts.sipstuff",
+        "language": "de",
+    }
+    updates = _sent(conn, "assist_pipeline/pipeline/update")
+    if check:
+        assert updates == []
+    else:
+        assert updates[0] | {"id": 0} == {
+            "id": 0,
+            "type": "assist_pipeline/pipeline/update",
+            "pipeline_id": "p1",
+            "name": "Home Assistant",
+            "conversation_engine": "conversation.claude",
+            "conversation_language": "de",
+            "prefer_local_intents": True,
+            "stt_engine": "stt.faster_whisper",
+            "stt_language": "de",
+            "tts_engine": "tts.sipstuff",
+            "tts_language": "de",
+            "tts_voice": "anton",
+        }
+
+
+def test_pipeline_set_stt_tts_unchanged_keeps_current_voice(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    current = {
+        "id": "p1",
+        "name": "Home Assistant",
+        "stt_engine": "stt.faster_whisper",
+        "stt_language": "de",
+        "tts_engine": "tts.sipstuff",
+        "tts_language": "de",
+        "tts_voice": "berta",
+    }
+    listing = {"preferred_pipeline": "p1", "pipelines": [current]}
+    conn = _pipeline_conn(monkeypatch, listing, STT_ENGINES, TTS_ENGINES, VOICES)
+    out = _pipeline_set("--stt", "stt.faster_whisper", "--tts", "tts.sipstuff")
+    assert out == {
+        "changed": False,
+        "pipeline": "Home Assistant",
+        "stt": "stt.faster_whisper",
+        "tts": "tts.sipstuff",
+        "voice": "berta",
+    }
+    assert _sent(conn, "assist_pipeline/pipeline/update") == []
+
+
+def test_pipeline_set_tts_voice_by_name(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _pipeline_conn(monkeypatch, PIPELINES, TTS_ENGINES, VOICES, None)
+    out = _pipeline_set("--tts", "tts.sipstuff", "--tts-language", "de", "--tts-voice", "Berta")
+    assert out["voice"] == "berta" and out["changed"] is True
+
+
+def _pipeline_fail(*args: str) -> tuple[int, dict[str, object], str]:
+    result = CliRunner().invoke(cli.app, ["--token", "secret", "pipeline", "set", *args])
+    return result.exit_code, json.loads(result.stdout), result.stderr
+
+
+@pytest.mark.parametrize(
+    ("args", "answers", "code", "message"),
+    [
+        (
+            ["--stt", "stt.faster_whisper", "--stt-language", "fr"],
+            [{"providers": [{"engine_id": "stt.faster_whisper", "supported_languages": []}]}],
+            1,
+            "stt.faster_whisper does not support language fr",
+        ),
+        (
+            ["--stt", "stt.faster_whisper", "--stt-language", "de"],
+            [{"providers": [{"engine_id": "stt.faster_whisper", "supported_languages": ["de-DE"]}]}],
+            1,
+            "stt.faster_whisper does not support language de (close matches: de-DE)",
+        ),
+        (["--stt", "stt.nope", "--stt-language", "de"], [STT_ENGINES], 1, "no stt engine stt.nope"),
+        (
+            ["--tts-platform", "wyoming"],
+            [[*VOICE_ENTITIES, {"entity_id": "tts.piper", "platform": "wyoming"}]],
+            1,
+            "several tts entities of platform wyoming: tts.piper, tts.sipstuff; use --tts",
+        ),
+        (
+            ["--tts", "tts.sipstuff", "--tts-language", "de", "--tts-voice", "Zoe"],
+            [TTS_ENGINES, VOICES],
+            1,
+            "tts.sipstuff has no voice Zoe for de; offered: Anton, Berta",
+        ),
+        (["--stt-language", "de"], [], 2, "--stt-language needs an STT engine"),
+        (["--stt", "stt.a", "--stt-platform", "wyoming"], [], 2, "--stt and --stt-platform are exclusive"),
+    ],
+)
+def test_pipeline_set_engine_errors(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], answers: list[object], code: int, message: str
+) -> None:
+    conn = _pipeline_conn(monkeypatch, PIPELINES, *answers)
+    exit_code, out, err = _pipeline_fail(*args)
+    assert exit_code == code
+    assert out == {"error": message, "changed": False, "pipeline": "Home Assistant"}
+    assert err.strip() == f"error: {message}"
+    assert _sent(conn, "assist_pipeline/pipeline/update") == []
 
 
 def _field(name: str, value: object) -> dict[str, object]:
@@ -1063,6 +1202,7 @@ class FakeSubentryFlows:
         self.saved = saved
         self.posts: list[tuple[str, object]] = []
         self.deleted: list[str] = []
+        self.hiccups: list[httpx.Response] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -1073,6 +1213,8 @@ class FakeSubentryFlows:
             return httpx.Response(200, json={"message": "ok"})
         body = json.loads(request.content)
         self.posts.append((path, body))
+        if self.hiccups:
+            return self.hiccups.pop(0)
         if path.endswith("/subentries/flow"):
             fields = [_field(k, self.saved[k]) for k in ("prompt", "recommended", "chat_model")]
             return httpx.Response(200, json={"type": "form", "flow_id": "f1", "step_id": "init", "data_schema": fields})
@@ -1132,6 +1274,86 @@ def test_subentry_set_unchanged_aborts_flow(isolated: Path, monkeypatch: pytest.
 
 def test_subentry_set_unknown_field(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     flows = FakeSubentryFlows(dict(SAVED))
-    _, _, exc = _subentry_set(monkeypatch, flows, "--type", "conversation", "max_tokens=1", "bogus=1", "--check")
-    assert isinstance(exc, HassError) and "no step offers ['bogus']" in str(exc)
+    code, out, _ = _subentry_set(monkeypatch, flows, "--type", "conversation", "max_tokens=1", "bogus=1", "--check")
+    assert code == 1
+    assert json.loads(str(out).splitlines()[0]) == {
+        "error": "Conv (step model): no step offers ['bogus']",
+        "changed": [],
+        "flow": {"subentry": "Conv", "step": "model", "type": "form"},
+    }
     assert flows.deleted == ["f1"] and flows.saved == SAVED
+
+
+def _subentry_run(
+    monkeypatch: pytest.MonkeyPatch, flows: FakeSubentryFlows, *args: str
+) -> tuple[int, dict[str, object], str]:
+    _pipeline_conn(monkeypatch, SUBENTRIES)
+    monkeypatch.setattr(cli, "HassRest", lambda config: HassRest(config, transport=httpx.MockTransport(flows.handler)))
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    result = CliRunner().invoke(cli.app, ["--token", "secret", "subentry", "set", "anthropic", *args])
+    return result.exit_code, json.loads(result.stdout), result.stderr
+
+
+NOT_LOADED = httpx.Response(200, json={"type": "abort", "flow_id": "f0", "reason": "entry_not_loaded"})
+API_ERROR = httpx.Response(
+    200, json={"type": "form", "flow_id": "f0", "step_id": "init", "errors": {"chat_model": "api_error"}}
+)
+SERVER_ERROR = httpx.Response(500, text="500 Internal Server Error")
+
+
+@pytest.mark.parametrize("hiccup", [NOT_LOADED, API_ERROR, SERVER_ERROR])
+def test_subentry_set_retries_transient(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, hiccup: httpx.Response
+) -> None:
+    flows = FakeSubentryFlows(dict(SAVED))
+    flows.hiccups = [hiccup, hiccup]
+    code, out, err = _subentry_run(monkeypatch, flows, "--type", "conversation", "max_tokens=16384")
+    assert code == 0 and out == {"changed": ["Conv"]}
+    assert err.count("retrying after:") == 2
+    assert flows.saved["max_tokens"] == 16384
+
+
+def test_subentry_set_gives_up_after_wait(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    flows = FakeSubentryFlows(dict(SAVED))
+    flows.hiccups = [NOT_LOADED]
+    code, out, err = _subentry_run(monkeypatch, flows, "--type", "conversation", "--wait", "0", "max_tokens=1")
+    assert code == 1
+    assert out == {
+        "error": "Conv (step start): entry_not_loaded",
+        "changed": [],
+        "flow": {"subentry": "Conv", "step": "start", "type": "abort", "reason": "entry_not_loaded"},
+    }
+    assert err == "error: Conv (step start): entry_not_loaded\n"
+    assert flows.deleted == []
+
+
+def test_subentry_set_permanent_form_error_is_not_retried(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    flows = FakeSubentryFlows(dict(SAVED))
+    flows.hiccups = [
+        httpx.Response(200, json={"type": "form", "flow_id": "f0", "step_id": "init", "errors": {"chat_model": "x"}})
+    ]
+    code, out, err = _subentry_run(monkeypatch, flows, "--type", "conversation", "max_tokens=1")
+    assert code == 1 and "retrying" not in err
+    assert out["flow"] == {"subentry": "Conv", "step": "init", "type": "form", "errors": {"chat_model": "x"}}
+
+
+def test_subentry_set_reports_progress(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    flows = FakeSubentryFlows(dict(SAVED))
+    original = flows.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and json.loads(request.content).get("subentry_id") == "s2":
+            return httpx.Response(400, json={"message": "bad"})
+        return original(request)
+
+    flows.handler = handler  # type: ignore[method-assign]
+    code, out, _ = _subentry_run(monkeypatch, flows, "max_tokens=16384")
+    assert code == 1
+    assert out["changed"] == ["Conv"]
+    assert str(out["error"]).startswith("Task (step start): POST /config/config_entries/subentries/flow -> HTTP 400")
+    assert out["flow"] == {"subentry": "Task", "step": "start", "status": 400}
+
+
+def test_subentry_set_usage_error_prints_json(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    code, out, _ = _subentry_run(monkeypatch, FakeSubentryFlows(dict(SAVED)))
+    assert code == 2 and out == {"error": "nothing to change", "changed": []}
