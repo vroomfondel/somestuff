@@ -1341,6 +1341,7 @@ def _engine_settings(
         language
         or pipeline.get(f"{domain}_language")
         or desired.get("conversation_language")
+        or desired.get("language")
         or pipeline.get("language")
     )
     if not effective_language:
@@ -1372,6 +1373,9 @@ def pipeline_set(
         str | None, typer.Option(help="Use the conversation entity of this integration, e.g. anthropic.")
     ] = None,
     language: Annotated[str | None, typer.Option(help="Conversation language.")] = None,
+    pipeline_language: Annotated[
+        str | None, typer.Option(help="Language of the pipeline itself, shown in the UI, e.g. de.")
+    ] = None,
     prefer_local_intents: Annotated[
         bool | None,
         typer.Option("--prefer-local-intents/--no-prefer-local-intents", help="Try local intents before the agent."),
@@ -1392,7 +1396,7 @@ def pipeline_set(
     ] = None,
     check: Annotated[bool, typer.Option("--check", help="Only report whether something would change.")] = False,
 ) -> None:
-    """Set agent, language, local intents, STT and TTS of a pipeline; prints one JSON line, also on errors.
+    """Set agent, languages, local intents, STT and TTS of a pipeline; prints one JSON line, also on errors.
 
     Args:
         ctx: Typer context.
@@ -1400,6 +1404,7 @@ def pipeline_set(
         agent: Conversation entity.
         agent_platform: Integration whose conversation entity becomes the agent.
         language: Conversation language.
+        pipeline_language: Pipeline language.
         prefer_local_intents: Handle local intents first.
         stt: Speech-to-text entity.
         stt_platform: Integration whose stt entity is used.
@@ -1427,6 +1432,8 @@ def pipeline_set(
                 )
             if language is not None:
                 desired["conversation_language"] = language
+            if pipeline_language is not None:
+                desired["language"] = pipeline_language
             if prefer_local_intents is not None:
                 desired["prefer_local_intents"] = prefer_local_intents
             _engine_settings(conn, pipeline, desired, "stt", stt, stt_platform, stt_language)

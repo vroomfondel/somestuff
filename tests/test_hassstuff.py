@@ -1137,6 +1137,18 @@ def test_pipeline_set_stt_tts_unchanged_keeps_current_voice(isolated: Path, monk
     assert _sent(conn, "assist_pipeline/pipeline/update") == []
 
 
+@pytest.mark.parametrize(("current", "changed"), [("en", True), ("de", False)])
+def test_pipeline_set_pipeline_language(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, current: str, changed: bool
+) -> None:
+    listing = {"preferred_pipeline": "p1", "pipelines": [{"id": "p1", "name": "Home Assistant", "language": current}]}
+    conn = _pipeline_conn(monkeypatch, listing, None)
+    out = _pipeline_set("--pipeline-language", "de")
+    assert out == {"changed": changed, "pipeline": "Home Assistant"}
+    updates = _sent(conn, "assist_pipeline/pipeline/update")
+    assert [u["language"] for u in updates] == (["de"] if changed else [])
+
+
 def test_pipeline_set_tts_voice_by_name(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _pipeline_conn(monkeypatch, PIPELINES, TTS_ENGINES, VOICES, None)
     out = _pipeline_set("--tts", "tts.sipstuff", "--tts-language", "de", "--tts-voice", "Berta")

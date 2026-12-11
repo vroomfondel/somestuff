@@ -54,7 +54,8 @@ the step and the `reason`/`errors` Home Assistant returned. It retries for `--wa
 entry is not loaded, the integration reports `api_error`/`cannot_connect`/`timeout_connect`, the flow vanished, or
 Home Assistant answers with HTTP 5xx or is unreachable.
 
-`pipeline set` changes only the given fields and checks STT/TTS languages against the engine first. `--stt-platform`
+`pipeline set` changes only the given fields and checks STT/TTS languages against the engine first. `--language`
+is the conversation language, `--pipeline-language` the pipeline's own `language` field shown in the UI. `--stt-platform`
 and `--tts-platform` pick the single `stt.*`/`tts.*` entity of an integration. Without `--tts-voice` the current voice
 is kept if the engine still offers it, otherwise the engine's first voice for the language is used.
 
@@ -74,7 +75,7 @@ hass-api entity-update sensor.foo --area Kitchen --name "Kitchen temperature"
 hass-api call logger.set_level homeassistant.components.mqtt=debug
 hass-api dashboard get my-dashboard --yaml > /tmp/d.yaml
 hass-api dashboard save /tmp/d.yaml my-dashboard --dry-run
-hass-api pipeline set --agent-platform anthropic --language de --prefer-local-intents \
+hass-api pipeline set --agent-platform anthropic --language de --pipeline-language de --prefer-local-intents \
   --stt-platform wyoming --stt-language de --tts-platform wyoming --tts-language de --check
 hass-api subentry set anthropic --type conversation max_tokens=16384 --wait 120
 hass-api ws config/label_registry/list
