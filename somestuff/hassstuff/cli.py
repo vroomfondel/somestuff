@@ -9,6 +9,7 @@ import datetime
 import difflib
 import fnmatch
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
@@ -55,11 +56,17 @@ automation_app = typer.Typer(no_args_is_help=True, help="Automations from the UI
 script_app = typer.Typer(no_args_is_help=True, help="Scripts from the UI config store.")
 trace_app = typer.Typer(no_args_is_help=True, help="Automation/script run traces.")
 dashboard_app = typer.Typer(no_args_is_help=True, help="Lovelace dashboards.")
+pipeline_app = typer.Typer(no_args_is_help=True, help="Assist pipelines.")
+subentry_app = typer.Typer(
+    no_args_is_help=True, help="Config subentries, e.g. conversation agents of an AI integration."
+)
 app.add_typer(helper_app, name="helper")
 app.add_typer(automation_app, name="automation")
 app.add_typer(script_app, name="script")
 app.add_typer(trace_app, name="trace")
 app.add_typer(dashboard_app, name="dashboard")
+app.add_typer(pipeline_app, name="pipeline")
+app.add_typer(subentry_app, name="subentry")
 
 YamlOpt = Annotated[bool, typer.Option("--yaml", help="Print YAML instead of JSON.")]
 YesOpt = Annotated[bool, typer.Option("--yes", "-y", help="Do not ask for confirmation.")]
@@ -1119,6 +1126,286 @@ def dashboard_save(
             return
         conn.call("lovelace/config/save", url_path=url_path, config=new)
     typer.echo("saved")
+
+
+def _pipeline(listing: JsonObject, ref: str | None) -> JsonObject:
+    """Pick a pipeline by ID or name, the preferred one without ``ref``.
+
+    Args:
+        listing: Result of ``assist_pipeline/pipeline/list``.
+        ref: Pipeline ID or name.
+
+    Returns:
+        The pipeline.
+
+    Raises:
+        typer.BadParameter: If no pipeline matches.
+    """
+    wanted = ref or listing.get("preferred_pipeline")
+    for pipeline in _as_objects(listing.get("pipelines")):
+        if wanted in (pipeline.get("id"), pipeline.get("name")):
+            return pipeline
+    raise typer.BadParameter(f"no pipeline {wanted}")
+
+
+def _platform_agent(conn: HassWebSocket, platform: str) -> str:
+    """Find the conversation entity of an integration.
+
+    Args:
+        conn: Open WebSocket connection.
+        platform: Integration domain, e.g. ``anthropic``.
+
+    Returns:
+        The first enabled ``conversation.*`` entity of that platform.
+
+    Raises:
+        HassError: If the platform has none.
+    """
+    agents = sorted(
+        e["entity_id"]
+        for e in conn.entity_registry()
+        if e.get("platform") == platform and e["entity_id"].startswith("conversation.") and not e.get("disabled_by")
+    )
+    if not agents:
+        raise HassError(f"no conversation entity of platform {platform}")
+    return agents[0]
+
+
+@pipeline_app.command("list")
+def pipeline_list(ctx: typer.Context, as_yaml: YamlOpt = False) -> None:
+    """List Assist pipelines and the preferred one.
+
+    Args:
+        ctx: Typer context.
+        as_yaml: Print YAML.
+    """
+    with HassWebSocket(_cfg(ctx)) as conn:
+        _dump(conn.call("assist_pipeline/pipeline/list"), as_yaml)
+
+
+@pipeline_app.command("set")
+def pipeline_set(
+    ctx: typer.Context,
+    pipeline_ref: Annotated[
+        str | None, typer.Argument(metavar="[PIPELINE]", help="Pipeline ID or name; default: the preferred one.")
+    ] = None,
+    agent: Annotated[str | None, typer.Option(help="Conversation entity, e.g. conversation.claude.")] = None,
+    agent_platform: Annotated[
+        str | None, typer.Option(help="Use the conversation entity of this integration, e.g. anthropic.")
+    ] = None,
+    language: Annotated[str | None, typer.Option(help="Conversation language.")] = None,
+    prefer_local_intents: Annotated[
+        bool | None,
+        typer.Option("--prefer-local-intents/--no-prefer-local-intents", help="Try local intents before the agent."),
+    ] = None,
+    check: Annotated[bool, typer.Option("--check", help="Only report whether something would change.")] = False,
+) -> None:
+    """Set conversation agent, language and local intents of a pipeline; prints one JSON line.
+
+    Args:
+        ctx: Typer context.
+        pipeline_ref: Pipeline ID or name.
+        agent: Conversation entity.
+        agent_platform: Integration whose conversation entity becomes the agent.
+        language: Conversation language.
+        prefer_local_intents: Handle local intents first.
+        check: Do not save.
+
+    Raises:
+        typer.BadParameter: For conflicting or missing options.
+    """
+    if agent and agent_platform:
+        raise typer.BadParameter("--agent and --agent-platform are exclusive")
+    with HassWebSocket(_cfg(ctx)) as conn:
+        pipeline = _pipeline(conn.call_object("assist_pipeline/pipeline/list"), pipeline_ref)
+        desired: JsonObject = {}
+        if agent or agent_platform:
+            desired["conversation_engine"] = agent or _platform_agent(conn, str(agent_platform))
+        if language is not None:
+            desired["conversation_language"] = language
+        if prefer_local_intents is not None:
+            desired["prefer_local_intents"] = prefer_local_intents
+        if not desired:
+            raise typer.BadParameter("nothing to change")
+        changed = any(pipeline.get(k) != v for k, v in desired.items())
+        if changed and not check:
+            update = {k: v for k, v in pipeline.items() if k != "id"} | desired
+            conn.call("assist_pipeline/pipeline/update", pipeline_id=pipeline["id"], **update)
+    result = {"changed": changed, "pipeline": pipeline.get("name")}
+    if "conversation_engine" in desired:
+        result["agent"] = desired["conversation_engine"]
+    typer.echo(json.dumps(result))
+
+
+SUBENTRY_FLOW: Final = "/config/config_entries/subentries/flow"
+
+
+def _config_entry(rest: HassRest, domain: str, entry_id: str | None) -> JsonObject:
+    """Pick the config entry of an integration.
+
+    Args:
+        rest: REST client.
+        domain: Integration domain.
+        entry_id: Entry ID; required when the domain has several entries.
+
+    Returns:
+        The config entry.
+
+    Raises:
+        HassError: If no entry or, without ``entry_id``, more than one matches.
+    """
+    entries = [
+        e
+        for e in rest.get_list("/config/config_entries/entry", {"domain": domain})
+        if entry_id in (None, e["entry_id"])
+    ]
+    if len(entries) != 1:
+        raise HassError(f"expected one {domain} config entry, found {len(entries)}")
+    return entries[0]
+
+
+def _form_values(form: JsonObject) -> JsonObject:
+    """Current values of a flow form: the suggested value, else the default.
+
+    Args:
+        form: Flow result of type ``form``.
+
+    Returns:
+        Field name to value.
+    """
+    values: JsonObject = {}
+    for field in _as_objects(form.get("data_schema") or []):
+        description = field.get("description")
+        suggested = description.get("suggested_value") if isinstance(description, dict) else None
+        values[str(field["name"])] = suggested if suggested is not None else field.get("default")
+    return values
+
+
+def _reconfigure_subentry(
+    rest: HassRest, entry_id: str, subentry: JsonObject, desired: JsonObject, check: bool, wait: float
+) -> bool:
+    """Walk the reconfigure flow of one subentry and save it only if a value differs.
+
+    Args:
+        rest: REST client.
+        entry_id: Config entry ID.
+        subentry: Entry of ``config_entries/subentries/list``.
+        desired: Field values to set; each must appear in some step.
+        check: Never save.
+        wait: Seconds to retry while the entry is not loaded.
+
+    Returns:
+        Whether a value differs.
+
+    Raises:
+        HassError: If the flow fails or no step offers a requested field.
+    """
+    title = subentry.get("title")
+    start: JsonObject = {"handler": [entry_id, subentry["subentry_type"]], "subentry_id": subentry["subentry_id"]}
+    deadline = time.monotonic() + wait
+    form = rest.post_object(SUBENTRY_FLOW, start)
+    while form.get("reason") == "entry_not_loaded" and time.monotonic() < deadline:
+        time.sleep(2)
+        form = rest.post_object(SUBENTRY_FLOW, start)
+    flow_id = form.get("flow_id")
+    pending = dict(desired)
+    differs = False
+    try:
+        while True:
+            if form.get("type") != "form" or form.get("errors"):
+                raise HassError(f"{title}: {form.get('errors') or form.get('reason') or form.get('type')}")
+            current = _form_values(form)
+            step_input: JsonObject = {k: v for k, v in current.items() if v is not None}
+            for key in [k for k in pending if k in current]:
+                step_input[key] = pending.pop(key)
+                differs = differs or current[key] != step_input[key]
+            if not pending and (not differs or check):
+                return differs
+            if check and form.get("last_step"):
+                raise HassError(f"{title}: no step offers {sorted(pending)}")
+            result = rest.post_object(f"{SUBENTRY_FLOW}/{flow_id}", step_input)
+            if result.get("type") == "form" and not result.get("errors"):
+                form = result
+                continue
+            if result.get("type") == "form":
+                raise HassError(f"{title}: {result['errors']}")
+            flow_id = None
+            if pending:
+                raise HassError(f"{title}: no step offers {sorted(pending)}")
+            if result.get("type") == "abort" and result.get("reason") == "reconfigure_successful":
+                return differs
+            raise HassError(f"{title}: {result.get('reason') or result.get('type')}")
+    finally:
+        if flow_id is not None:
+            try:
+                rest.delete(f"{SUBENTRY_FLOW}/{flow_id}")
+            except HassError:
+                pass
+
+
+@subentry_app.command("list")
+def subentry_list(
+    ctx: typer.Context,
+    domain: Annotated[str, typer.Argument(help="Integration domain, e.g. anthropic.")],
+    entry: Annotated[str | None, typer.Option(help="Config entry ID, if the domain has several.")] = None,
+    as_yaml: YamlOpt = False,
+) -> None:
+    """List the subentries of an integration.
+
+    Args:
+        ctx: Typer context.
+        domain: Integration domain.
+        entry: Config entry ID.
+        as_yaml: Print YAML.
+    """
+    with HassRest(_cfg(ctx)) as rest:
+        entry_id = _config_entry(rest, domain, entry)["entry_id"]
+    with HassWebSocket(_cfg(ctx)) as conn:
+        _dump(conn.call("config_entries/subentries/list", entry_id=entry_id), as_yaml)
+
+
+@subentry_app.command("set")
+def subentry_set(
+    ctx: typer.Context,
+    domain: Annotated[str, typer.Argument(help="Integration domain, e.g. anthropic.")],
+    kv: KvArg = None,
+    data: DataOpt = None,
+    subentry_type: Annotated[
+        list[str] | None, typer.Option("--type", help="Only subentries of this type; repeatable.")
+    ] = None,
+    entry: Annotated[str | None, typer.Option(help="Config entry ID, if the domain has several.")] = None,
+    wait: Annotated[float, typer.Option(help="Seconds to wait for the entry to load.")] = 60.0,
+    check: Annotated[bool, typer.Option("--check", help="Only report which subentries would change.")] = False,
+) -> None:
+    """Set fields of every subentry via its reconfigure flow; prints one JSON line.
+
+    Args:
+        ctx: Typer context.
+        domain: Integration domain.
+        kv: Fields as key=value pairs.
+        data: Fields as JSON.
+        subentry_type: Subentry types to touch.
+        entry: Config entry ID.
+        wait: Retry window while the entry is not loaded.
+        check: Do not save.
+
+    Raises:
+        typer.BadParameter: Without fields.
+    """
+    desired = _parse_kv(kv, data)
+    if not desired:
+        raise typer.BadParameter("nothing to change")
+    with HassRest(_cfg(ctx)) as rest:
+        entry_id = str(_config_entry(rest, domain, entry)["entry_id"])
+        with HassWebSocket(_cfg(ctx)) as conn:
+            subentries = conn.call_list("config_entries/subentries/list", entry_id=entry_id)
+        changed = [
+            s.get("title")
+            for s in subentries
+            if (not subentry_type or s.get("subentry_type") in subentry_type)
+            and _reconfigure_subentry(rest, entry_id, s, desired, check, wait)
+        ]
+    typer.echo(json.dumps({"changed": changed}))
 
 
 def run() -> None:

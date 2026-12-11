@@ -962,3 +962,176 @@ def test_real_loopback_roundtrip_events_and_drop() -> None:
         assert ws.call("ping") == "pong"
         ws.close()
         server.shutdown()
+
+
+PIPELINES = {
+    "preferred_pipeline": "p1",
+    "pipelines": [
+        {"id": "p0", "name": "Other", "conversation_engine": "conversation.home_assistant"},
+        {
+            "id": "p1",
+            "name": "Home Assistant",
+            "conversation_engine": "conversation.home_assistant",
+            "conversation_language": "de",
+            "prefer_local_intents": False,
+            "tts_engine": "tts.piper",
+        },
+    ],
+}
+ENTITIES = [
+    {"entity_id": "conversation.claude", "platform": "anthropic"},
+    {"entity_id": "ai_task.claude", "platform": "anthropic"},
+    {"entity_id": "conversation.old", "platform": "anthropic", "disabled_by": "user"},
+]
+
+
+def _pipeline_conn(monkeypatch: pytest.MonkeyPatch, *answers: object) -> FakeConnection:
+    frames: list[dict[str, object]] = [{"type": "auth_required", "ha_version": "2026.12.0"}, {"type": "auth_ok"}]
+    frames += [{"id": n, "type": "result", "success": True, "result": a} for n, a in enumerate(answers, 1)]
+    conn = FakeConnection(frames)
+    _fake_connect(monkeypatch, conn)
+    return conn
+
+
+def _pipeline_set(*args: str) -> object:
+    result = CliRunner().invoke(cli.app, ["--token", "secret", "pipeline", "set", *args])
+    assert result.exit_code == 0, result.output
+    return json.loads(result.output)
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_pipeline_set_platform_agent(isolated: Path, monkeypatch: pytest.MonkeyPatch, check: bool) -> None:
+    conn = _pipeline_conn(monkeypatch, PIPELINES, ENTITIES, None)
+    args = ["--agent-platform", "anthropic", "--language", "de", "--prefer-local-intents"]
+    out = _pipeline_set(*args, *(["--check"] if check else []))
+    assert out == {"changed": True, "pipeline": "Home Assistant", "agent": "conversation.claude"}
+    updates = [f for f in conn.sent if f.get("type") == "assist_pipeline/pipeline/update"]
+    if check:
+        assert updates == []
+    else:
+        assert updates == [
+            {
+                "id": 3,
+                "type": "assist_pipeline/pipeline/update",
+                "pipeline_id": "p1",
+                "name": "Home Assistant",
+                "conversation_engine": "conversation.claude",
+                "conversation_language": "de",
+                "prefer_local_intents": True,
+                "tts_engine": "tts.piper",
+            }
+        ]
+
+
+def test_pipeline_set_unchanged_by_name(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _pipeline_conn(monkeypatch, PIPELINES)
+    out = _pipeline_set("Other", "--agent", "conversation.home_assistant")
+    assert out == {"changed": False, "pipeline": "Other", "agent": "conversation.home_assistant"}
+    assert [f["type"] for f in conn.sent] == ["auth", "assist_pipeline/pipeline/list"]
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--agent", "conversation.a", "--agent-platform", "x"], "exclusive"),
+        ([], "nothing to change"),
+        (["nope", "--language", "de"], "no pipeline nope"),
+    ],
+)
+def test_pipeline_set_rejects(isolated: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], message: str) -> None:
+    _pipeline_conn(monkeypatch, PIPELINES)
+    result = CliRunner().invoke(cli.app, ["--token", "secret", "pipeline", "set", *args])
+    assert result.exit_code == 2
+    assert message in result.output
+
+
+def test_pipeline_set_platform_without_agent(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _pipeline_conn(monkeypatch, PIPELINES, ENTITIES)
+    result = CliRunner().invoke(cli.app, ["--token", "secret", "pipeline", "set", "--agent-platform", "openai"])
+    assert isinstance(result.exception, HassError)
+    assert "no conversation entity of platform openai" in str(result.exception)
+
+
+def _field(name: str, value: object) -> dict[str, object]:
+    return {"name": name, "default": None, "description": {"suggested_value": value}}
+
+
+class FakeSubentryFlows:
+    """Two-step reconfigure flow (init, model) as the anthropic integration runs it."""
+
+    def __init__(self, saved: dict[str, object]) -> None:
+        self.saved = saved
+        self.posts: list[tuple[str, object]] = []
+        self.deleted: list[str] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET":
+            return httpx.Response(200, json=[{"entry_id": "e1", "domain": "anthropic"}])
+        if request.method == "DELETE":
+            self.deleted.append(path.rsplit("/", 1)[1])
+            return httpx.Response(200, json={"message": "ok"})
+        body = json.loads(request.content)
+        self.posts.append((path, body))
+        if path.endswith("/subentries/flow"):
+            fields = [_field(k, self.saved[k]) for k in ("prompt", "recommended", "chat_model")]
+            return httpx.Response(200, json={"type": "form", "flow_id": "f1", "step_id": "init", "data_schema": fields})
+        if "prompt" in body and body.get("recommended") is not False:
+            return httpx.Response(200, json={"type": "abort", "reason": "reconfigure_successful"})
+        if "max_tokens" not in body:
+            fields = [_field(k, self.saved[k]) for k in ("max_tokens", "web_search")]
+            fields.append({"name": "code_execution", "default": False})
+            return httpx.Response(
+                200,
+                json={"type": "form", "flow_id": "f1", "step_id": "model", "last_step": True, "data_schema": fields},
+            )
+        self.saved.update(body)
+        return httpx.Response(200, json={"type": "abort", "reason": "reconfigure_successful"})
+
+
+SAVED = {"prompt": "p", "recommended": False, "chat_model": "m1", "max_tokens": 3000, "web_search": False}
+SUBENTRIES = [
+    {"subentry_id": "s1", "subentry_type": "conversation", "title": "Conv"},
+    {"subentry_id": "s2", "subentry_type": "ai_task_data", "title": "Task"},
+]
+
+
+def _subentry_set(
+    monkeypatch: pytest.MonkeyPatch, flows: FakeSubentryFlows, *args: str
+) -> tuple[int, object, BaseException | None]:
+    _pipeline_conn(monkeypatch, SUBENTRIES)
+    monkeypatch.setattr(cli, "HassRest", lambda config: HassRest(config, transport=httpx.MockTransport(flows.handler)))
+    result = CliRunner().invoke(cli.app, ["--token", "secret", "subentry", "set", "anthropic", *args])
+    output = json.loads(result.output) if result.exit_code == 0 else result.output
+    return result.exit_code, output, result.exception
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_subentry_set_two_steps(isolated: Path, monkeypatch: pytest.MonkeyPatch, check: bool) -> None:
+    flows = FakeSubentryFlows(dict(SAVED))
+    args = ["--type", "conversation", "max_tokens=16384", "web_search=true", "code_execution=false"]
+    code, out, _ = _subentry_set(monkeypatch, flows, *args, *(["--check"] if check else []))
+    assert code == 0 and out == {"changed": ["Conv"]}
+    init_input = flows.posts[1][1]
+    assert init_input == {"prompt": "p", "recommended": False, "chat_model": "m1"}
+    if check:
+        assert len(flows.posts) == 2 and flows.deleted == ["f1"]
+        assert flows.saved == SAVED
+    else:
+        assert flows.posts[2][1] == {"max_tokens": 16384, "web_search": True, "code_execution": False}
+        assert flows.deleted == []
+        assert flows.saved["max_tokens"] == 16384
+
+
+def test_subentry_set_unchanged_aborts_flow(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    flows = FakeSubentryFlows(dict(SAVED))
+    code, out, _ = _subentry_set(monkeypatch, flows, "--type", "conversation", "chat_model=m1", "max_tokens=3000")
+    assert code == 0 and out == {"changed": []}
+    assert flows.deleted == ["f1"]
+
+
+def test_subentry_set_unknown_field(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    flows = FakeSubentryFlows(dict(SAVED))
+    _, _, exc = _subentry_set(monkeypatch, flows, "--type", "conversation", "max_tokens=1", "bogus=1", "--check")
+    assert isinstance(exc, HassError) and "no step offers ['bogus']" in str(exc)
+    assert flows.deleted == ["f1"] and flows.saved == SAVED

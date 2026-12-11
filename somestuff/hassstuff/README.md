@@ -42,6 +42,8 @@ Both `*.local.txt` files are searched in the current directory and every parent 
 | `script list\|get\|put\|delete`                         | REST      | UI scripts, as above                                       |
 | `trace list [REF]` / `trace get REF [RUN_ID]`           | REST + WS | Run traces, without `RUN_ID` the latest run                |
 | `dashboard list\|get [URL_PATH]\|save FILE [URL_PATH]`  | WS        | Lovelace dashboards in storage mode                        |
+| `pipeline list\|set [PIPELINE] [--agent-platform P] …`  | WS        | Assist pipelines, `set` prints one JSON line               |
+| `subentry list\|set DOMAIN [k=v …] [--type T]`          | REST + WS | Subentries, `set` runs the reconfigure flow                |
 | `ws TYPE [k=v …] [--data JSON]`                         | WS        | Any WebSocket command                                      |
 
 `k=v` values are parsed as JSON where possible (`max=300`, `options='["a","b"]'`), otherwise as text.
