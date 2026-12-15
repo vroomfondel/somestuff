@@ -1,31 +1,66 @@
-<html>
-<body>
-Datum der Niederschlagsmenge sind wie angegeben.<br />
-Meßwert der hydrostatischen Pegelsonde und berechneter Abstand von Wasseroberfläche bis Oberkante Rohr ist von {{wasserandma_dt}}.<br /><br /><br />
-
-<table border="1">
-    <tr><td>Meßwert (V)</td><td>{{ '%0.3f' % current_busvoltage | float }}</td></tr>
-    <tr><td>Meßwert (mA)</td><td>{{ '%0.3f' % current_ma | float }}</td></tr>
-    <tr><td>Wasseroberfläche bis Oberkante (cm)</td><td>{{ '%0.3f' % wasserbisoberkante | float }}</td></tr>
-
-    <tr><td colspan="2"><br /><br /><br /></td></tr>
-
-    {% for data, overall in [(netatmodata["measures_yesterday"], rain_overall_yesterday), (netatmodata["measures_today"], rain_overall_today)] -%}
-        {% for mss in data %}
-            {% set rain = mss["rain"] | float -%}
-            {% set date = mss["date"] -%}
-            {% set datetime = mss["datetime"]  -%}
-            {% set time_millis = mss["time_millis"] | float -%}
-            <tr>
-                <td>{{ datetime }}</td>
-                <td>{{ '%0.3f' % rain }}</td>
-            </tr>
-        {% endfor -%}
-        <tr><td><b>OVERALL</b></td><td>{{ '%0.3f' % overall }} mm/m²</td></tr>
-        {% if loop.index == 1 %}<tr><td colspan="2"><br /><br /><br /></td></tr>{% endif -%}
-    {% endfor -%}
-
-</table><br /><br /><br />
+<!DOCTYPE html>
+{%- set font = "font-family:Arial,Helvetica,sans-serif;" %}
+{%- set accent = "#1f5c8f" %}
+{%- set barcolor = "#5b8fc7" %}
+{%- set barwidth = 240 %}
+{%- set line = "border-bottom:1px solid #e3e5e8;" %}
+{%- set measures_yesterday = netatmodata["measures_yesterday"] %}
+{%- set measures_today = netatmodata["measures_today"] %}
+{%- set rain_max = (measures_yesterday + measures_today) | map(attribute="rain") | map("float") | max | default(0) | float %}
+{%- macro tile(value, label, width, big=false) -%}
+{%- set bg = "#e8f0f7" if big else "#f3f4f6" -%}
+<td width="{{ width }}" align="center" valign="middle" bgcolor="{{ bg }}" style="{{ font }}background-color:{{ bg }};border-radius:6px;padding:{{ '16px 8px' if big else '12px 6px' }};"><div style="font-size:{{ '34px' if big else '22px' }};line-height:1.1;font-weight:bold;color:{{ accent if big else '#333333' }};">{{ value }}</div><div style="font-size:11px;color:#666666;padding-top:4px;">{{ label }}</div></td>
+{%- endmacro %}
+{%- macro gap() -%}
+<td width="8" style="font-size:0;line-height:0;">&nbsp;</td>
+{%- endmacro %}
+<html lang="de">
+<head><meta charset="utf-8"><title>Status Pegelsonde und Niederschlag</title></head>
+<body style="margin:0;padding:0;background-color:#ffffff;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff"><tr><td align="center" style="padding:16px 8px;">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;">
+<tr><td style="{{ font }}font-size:13px;line-height:1.5;color:#444444;padding-bottom:14px;">Datum der Niederschlagsmenge sind wie angegeben. Messwert der hydrostatischen Pegelsonde und berechneter Abstand von Wasseroberfläche bis Oberkante Rohr ist von {{ wasserandma_dt }}.</td></tr>
+<tr><td>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+{{ tile('%0.3f' % wasserbisoberkante | float, "Wasseroberfläche bis Oberkante (cm)", "50%", true) }}{{ gap() }}{{ tile('%0.3f' % current_busvoltage | float, "Messwert (V)", "25%") }}{{ gap() }}{{ tile('%0.3f' % current_ma | float, "Messwert (mA)", "25%") }}
+</tr></table>
+</td></tr>
+<tr><td style="font-size:0;line-height:8px;">&nbsp;</td></tr>
+<tr><td>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+{{ tile('%0.3f' % rain_overall_yesterday | float, "Niederschlag gestern (mm/m²)", "50%") }}{{ gap() }}{{ tile('%0.3f' % rain_overall_today | float, "Niederschlag heute bisher (mm/m²)", "50%") }}
+</tr></table>
+</td></tr>
+<tr><td style="{{ font }}font-size:11px;color:#888888;padding-top:8px;">Messzeitpunkt: {{ wasserandma_dt }}</td></tr>
+<tr><td>
+{%- for title, data, overall in [("gestern", measures_yesterday, rain_overall_yesterday), ("heute", measures_today, rain_overall_today)] %}
+{%- set head = font ~ "font-size:11px;color:#888888;padding:4px 8px;border-bottom:1px solid #999999;" %}
+{%- set foot = font ~ "font-size:12px;font-weight:bold;color:#222222;padding:6px 8px;border-top:2px solid " ~ barcolor ~ ";" %}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr><td style="{{ font }}font-size:13px;font-weight:bold;color:#333333;padding:20px 8px 6px 8px;">Niederschlag {{ title }}{% if data %} <span style="font-weight:normal;color:#888888;">{{ data[0]["date"] }}</span>{% endif %}</td></tr>
+<tr><td>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr><td width="60" style="{{ head }}">Uhrzeit</td><td width="60" align="right" style="{{ head }}">mm/m²</td><td style="{{ head }}">&nbsp;</td></tr>
+{%- for mss in data %}
+{%- set rain = mss["rain"] | float %}
+{%- set color = "#222222" if rain > 0 else "#a0a0a0" %}
+{%- set cell = font ~ "font-size:12px;color:" ~ color ~ ";padding:4px 8px;" ~ line %}
+<tr><td width="60" style="{{ cell }}">{{ mss["datetime"][-5:] }}</td><td width="60" align="right" style="{{ cell }}">{{ '%0.3f' % rain }}</td><td style="padding:4px 8px;{{ line }}">
+{%- if rain > 0 and rain_max > 0 %}
+{%- set w = [1, (rain / rain_max * barwidth) | round | int] | max -%}
+<table role="presentation" width="{{ w }}" cellpadding="0" cellspacing="0" border="0"><tr><td width="{{ w }}" height="10" bgcolor="{{ barcolor }}" style="background-color:{{ barcolor }};font-size:1px;line-height:10px;">&nbsp;</td></tr></table>
+{%- else -%}
+&nbsp;
+{%- endif -%}
+</td></tr>
+{%- endfor %}
+<tr><td style="{{ foot }}">Summe</td><td colspan="2" style="{{ foot }}">{{ '%0.3f' % overall | float }} mm/m²</td></tr>
+</table>
+</td></tr>
+</table>
+{%- endfor %}
+</td></tr>
+</table>
+</td></tr></table>
 </body>
 </html>
-

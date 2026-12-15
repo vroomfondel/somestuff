@@ -48,7 +48,7 @@ tabulate
 pathvalidate
 
 mqttstuff>=0.0.10
-reputils>=0.0.18
+reputils>=0.0.19
 
 # hassstuff (Home Assistant REST + WebSocket)
 httpx

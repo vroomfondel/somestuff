@@ -127,6 +127,10 @@ jobs:
     needs: build-selector
     runs-on: ubuntu-latest
     if: ${{ needs.build-selector.outputs.main == 'true' }}
+    # job level: a skipped run (failed tests) must not cancel a running build; a newer build cancels an older one
+    concurrency:
+      group: ${{ github.workflow }}-build
+      cancel-in-progress: true
     steps:
       # Get the repository's code
       # NOTE: not really needed since build-push-action uses the "Git context"
@@ -185,6 +189,10 @@ jobs:
     needs: build-selector
     runs-on: ubuntu-latest
     if: ${{ needs.build-selector.outputs.mosquitto == 'true' }}
+    # job level: a skipped run (failed tests) must not cancel a running build; a newer build cancels an older one
+    concurrency:
+      group: ${{ github.workflow }}-build-mosquitto
+      cancel-in-progress: true
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -221,6 +229,10 @@ jobs:
     needs: build-selector
     runs-on: ubuntu-latest
     if: ${{ needs.build-selector.outputs.tangstuff == 'true' }}
+    # job level: a skipped run (failed tests) must not cancel a running build; a newer build cancels an older one
+    concurrency:
+      group: ${{ github.workflow }}-build-tang
+      cancel-in-progress: true
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -260,6 +272,10 @@ jobs:
     needs: build-selector
     runs-on: ubuntu-latest
     if: ${{ needs.build-selector.outputs.python314jit == 'true' }}
+    # job level: a skipped run (failed tests) must not cancel a running build; a newer build cancels an older one
+    concurrency:
+      group: ${{ github.workflow }}-build-python314jit
+      cancel-in-progress: true
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -297,6 +313,10 @@ jobs:
     needs: build-selector
     runs-on: ubuntu-latest
     if: ${{ needs.build-selector.outputs.python314pandasmultiarch == 'true' }}
+    # job level: a skipped run (failed tests) must not cancel a running build; a newer build cancels an older one
+    concurrency:
+      group: ${{ github.workflow }}-build-python314pandasmultiarch
+      cancel-in-progress: true
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -338,6 +358,10 @@ jobs:
     needs: build-selector
     runs-on: ubuntu-latest
     if: ${{ needs.build-selector.outputs.f2bapistuff == 'true' }}
+    # job level: a skipped run (failed tests) must not cancel a running build; a newer build cancels an older one
+    concurrency:
+      group: ${{ github.workflow }}-build-f2bapi
+      cancel-in-progress: true
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -379,6 +403,10 @@ jobs:
     needs: build-selector
     runs-on: ubuntu-latest
     if: ${{ needs.build-selector.outputs.postfixpgsqlstuff == 'true' }}
+    # job level: a skipped run (failed tests) must not cancel a running build; a newer build cancels an older one
+    concurrency:
+      group: ${{ github.workflow }}-build-postfixpgsql
+      cancel-in-progress: true
     steps:
       - name: Checkout
         uses: actions/checkout@v7
