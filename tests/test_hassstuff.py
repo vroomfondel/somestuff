@@ -1,5 +1,6 @@
 """Tests for somestuff.hassstuff (client + CLI, no live Home Assistant)."""
 
+import datetime
 import json
 import logging
 import queue
@@ -289,6 +290,37 @@ def test_put_aborts_on_other_errors(isolated: Path, monkeypatch: pytest.MonkeyPa
     assert isinstance(result.exception, HassError)
     assert result.exception.status_code == 401
     assert posted == []
+
+
+@pytest.mark.parametrize(
+    ("args", "prefix", "answer"),
+    [
+        (["history", "sun.sun", "--hours", "168"], "/api/history/period/", [[]]),
+        (["logbook", "sun.sun", "--hours", "168"], "/api/logbook/", []),
+        (["logbook", "--hours", "168"], "/api/logbook/", []),
+    ],
+)
+def test_window_ends_now(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], prefix: str, answer: object
+) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=answer)
+
+    monkeypatch.setattr(cli, "HassRest", lambda config: HassRest(config, transport=httpx.MockTransport(handler)))
+    before = datetime.datetime.now(datetime.UTC)
+    result = CliRunner().invoke(cli.app, ["--token", "t", *args])
+    after = datetime.datetime.now(datetime.UTC)
+    assert result.exit_code == 0, result.output
+    [request] = seen
+    assert request.url.path.startswith(prefix)
+    start = datetime.datetime.fromisoformat(request.url.path.removeprefix(prefix))
+    end = datetime.datetime.fromisoformat(request.url.params["end_time"])
+    assert before <= end <= after
+    assert end - start == datetime.timedelta(hours=168)
+    assert ("entity" in request.url.params) == ("sun.sun" in args and prefix == "/api/logbook/")
 
 
 @pytest.mark.parametrize(

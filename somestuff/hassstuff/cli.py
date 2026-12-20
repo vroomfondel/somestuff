@@ -276,16 +276,20 @@ def _matches(pattern: str | None, *fields: str | None) -> bool:
     return False
 
 
-def _since(hours: float) -> str:
-    """ISO timestamp ``hours`` before now (UTC).
+def _window(hours: float) -> tuple[str, str]:
+    """Start and end of a look-back window ending now (UTC).
+
+    Home Assistant's history and logbook endpoints end one day after the start unless ``end_time`` is given, so
+    callers must always pass the end as well.
 
     Args:
         hours: Look-back window.
 
     Returns:
-        ISO 8601 timestamp.
+        ISO 8601 timestamps ``(start, end)``.
     """
-    return (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=hours)).isoformat()
+    now = datetime.datetime.now(datetime.UTC)
+    return (now - datetime.timedelta(hours=hours)).isoformat(), now.isoformat()
 
 
 def _as_objects(value: JsonValue) -> list[JsonObject]:
@@ -517,11 +521,12 @@ def history(
         hours: Look-back window in hours.
         attributes: Print full JSON including attributes.
     """
-    params = {"filter_entity_id": ",".join(entity_ids)}
+    start, end = _window(hours)
+    params = {"filter_entity_id": ",".join(entity_ids), "end_time": end}
     if not attributes:
         params |= {"minimal_response": "", "no_attributes": ""}
     with HassRest(_cfg(ctx)) as rest:
-        result = rest.get(f"/history/period/{_since(hours)}", params)
+        result = rest.get(f"/history/period/{start}", params)
     if attributes:
         _dump(result)
         return
@@ -549,9 +554,12 @@ def logbook(
         entity_id: Optional entity filter.
         hours: Look-back window in hours.
     """
-    params = {"entity": entity_id} if entity_id else None
+    start, end = _window(hours)
+    params = {"end_time": end}
+    if entity_id:
+        params["entity"] = entity_id
     with HassRest(_cfg(ctx)) as rest:
-        entries = rest.get_list(f"/logbook/{_since(hours)}", params)
+        entries = rest.get_list(f"/logbook/{start}", params)
     for e in entries:
         context = " ".join(
             f"{k}={_s(e.get(k))}"
