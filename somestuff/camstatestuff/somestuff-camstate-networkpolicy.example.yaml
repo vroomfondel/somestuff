@@ -1,0 +1,45 @@
+# Example only. The pod serves nothing: no ingress at all, egress only to DNS,
+# the frame source and the MQTT broker. Adapt the namespaces, labels and ports
+# to your cluster before applying; the selectors below are placeholders.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: somestuff-camstate
+  namespace: somestuff
+spec:
+  podSelector:
+    matchLabels:
+      app: somestuff-camstate
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mosquitto
+          podSelector:
+            matchLabels:
+              app: mosquitto
+      ports:
+        - {protocol: TCP, port: 1883}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: go2rtc
+          podSelector:
+            matchLabels:
+              app: go2rtc
+      ports:
+        - {protocol: TCP, port: 1984}

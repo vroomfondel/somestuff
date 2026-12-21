@@ -1,0 +1,15 @@
+# Example only. Optional: keeps reference images and saved state-change frames
+# across rescheduling. To use it, replace the emptyDir block in
+# somestuff_camstate_deployment.yml with the marked persistentVolumeClaim block.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: somestuff-camstate-data
+  namespace: somestuff
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # storageClassName: CHANGE_ME   # unset = cluster default class
+  resources:
+    requests:
+      storage: 1Gi

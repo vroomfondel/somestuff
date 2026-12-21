@@ -1,0 +1,80 @@
+# Example only. Copy to somestuff-camstate-configmap.local.yaml (gitignored via
+# *.local.*), adapt it to your camera and `kubectl apply -f` it.
+# Mappings are merged over the packaged camstate.yaml, lists are replaced as a whole
+# (zones, masks, anchors, bar_rows). Environment variables CAMSTATE_* from the
+# Deployment win over this file. Secrets (MQTT password, Home Assistant token)
+# belong in the Secret or the environment, never here.
+# All coordinates are pixels of the frame the source delivers.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: somestuff-camstate-config
+  namespace: somestuff
+data:
+  camstate.local.yaml: |
+    detector:
+      name: example gate
+      roi: {x0: 478, y0: 844, x1: 646, y1: 952}
+      # Zones split the ROI horizontally; contrast_open/closed are the measured
+      # contrast levels of the open and the closed gate (tune with `camstate eval`).
+      zones:
+        - {name: left, x0: 478, x1: 562, contrast_open: 40.0, contrast_closed: 80.0, weight: 0.4, decisive: false}
+        - {name: right, x0: 562, x1: 646, contrast_open: 25.0, contrast_closed: 45.0, weight: 0.6, decisive: true}
+      # Polygons excluded from the evaluation (posts, plants, reflections).
+      masks:
+        - [[486, 915], [500, 915], [500, 1004], [486, 1004]]
+        - [[528, 915], [546, 915], [546, 1004], [528, 1004]]
+      # Fixed landmarks used to align every frame against the reference images.
+      anchors:
+        - {name: left_post, x0: 452, y0: 846, x1: 484, y1: 978}
+        - {name: right_post, x0: 640, y0: 840, x1: 674, y1: 1004}
+      anchor_search_margin: 30
+      bar_rows: [877, 902, 926]
+      top_edge_row: 849
+      segments: 4
+      thresholds:
+        night_saturation: 12.0
+        brightness_min: 6.0
+        brightness_max: 235.0
+        anchor_quality_min: 0.5
+        anchors_good_min: 2
+        shift_max: 20
+        bar_tolerance: 3
+        bar_contrast_min: 40.0
+        canny_low: 30.0
+        canny_high: 90.0
+        edge_tolerance_px: 2
+        edges_open: 0.80
+        edges_closed: 0.93
+        p_closed_min: 0.5
+        p_not_closed_max: 0.3
+
+    source:
+      type: url
+      timeout_s: 10
+      url:
+        url: http://go2rtc.go2rtc.svc.cluster.local:1984/api/frame.jpeg?src=example_gate
+        verify_tls: true
+      # Alternative: Home Assistant camera proxy (slower, token in the Secret as CAMSTATE_SOURCE__HASS__TOKEN)
+      # type: hass
+      # hass:
+      #   url: http://homeassistant.homeassistant.svc.cluster.local:8123
+      #   entity: camera.example_gate
+
+    service:
+      interval_s: 5
+      debounce: 2
+      unknown_after: 3
+      save_changes_max: 200
+
+    mqtt:
+      host: mosquitto.mosquitto.svc.cluster.local
+      port: 1883
+      username: camstate
+      base_topic: camstate
+      object_id: example_gate
+      device_name: Example gate
+      discovery: true
+      discovery_prefix: homeassistant
+      device_class: garage_door
+      diagnostic_measurements: [p_min, p_weighted]

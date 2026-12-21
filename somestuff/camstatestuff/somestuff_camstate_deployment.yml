@@ -1,0 +1,109 @@
+---
+# Gate-state sensor: polls a camera frame, evaluates it and publishes the state
+# to MQTT with Home Assistant discovery (see README.md, section Service).
+# The pod only makes outbound connections (frame source + MQTT broker).
+#
+# Prerequisites:
+#   - namespace 'somestuff'
+#   - Secret 'somestuff-camstate-secret' (see somestuff-camstate-secret.example.yaml)
+#   - ConfigMap 'somestuff-camstate-config' with key camstate.local.yaml, e.g.
+#       kubectl -n somestuff create configmap somestuff-camstate-config --from-file=camstate.local.yaml
+#     (detector block, source and mqtt host; no secrets in it), see
+#     somestuff-camstate-configmap.example.yaml
+#   - optional: PVC 'somestuff-camstate-data' (somestuff-camstate-pvc.example.yaml), NetworkPolicy
+#     (somestuff-camstate-networkpolicy.example.yaml)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: somestuff-camstate-deployment
+  namespace: somestuff
+  labels:
+    app: somestuff-camstate
+  annotations:
+    keel.sh/policy: force
+    keel.sh/match-tag: "true"
+    keel.sh/pollSchedule: "@every 5m"
+    keel.sh/trigger: poll
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: somestuff-camstate
+  template:
+    metadata:
+      labels:
+        app: somestuff-camstate
+    spec:
+      restartPolicy: Always
+      securityContext:
+        runAsUser: 1200
+        runAsGroup: 1201
+        fsGroup: 1201
+      containers:
+        - name: somestuff-camstate
+          image: xomoxcc/somestuff:latest
+          command:
+            - /bin/sh
+            - -c
+            - exec tini -- python3 -m somestuff.camstatestuff run
+          env:
+            - name: CAMSTATE_SERVICE__INTERVAL_S
+              value: "5"
+            - name: CAMSTATE_SERVICE__DEBOUNCE
+              value: "2"
+            - name: CAMSTATE_SERVICE__REFERENCE_DIR
+              value: "/data/reference"
+            - name: CAMSTATE_SERVICE__SAVE_CHANGES_DIR
+              value: "/data/changes"
+            - name: CAMSTATE_SERVICE__HEARTBEAT_FILE
+              value: "/tmp/camstate.heartbeat"
+            - name: CAMSTATE_MQTT__HOST
+              value: "mosquitto.mosquitto.svc.cluster.local"
+            - name: CAMSTATE_MQTT__BASE_TOPIC
+              value: "camstate"
+            - name: CAMSTATE_MQTT__OBJECT_ID
+              value: "example_gate"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: TZ
+              value: "Europe/Berlin"
+          envFrom:
+            - secretRef:
+                name: somestuff-camstate-secret
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test $(( $(date +%s) - $(stat -c %Y /tmp/camstate.heartbeat) )) -lt 120
+            initialDelaySeconds: 90
+            periodSeconds: 30
+            failureThreshold: 3
+          volumeMounts:
+            - name: config
+              mountPath: /app/camstate.local.yaml
+              subPath: camstate.local.yaml
+              readOnly: true
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 384Mi
+      volumes:
+        - name: config
+          configMap:
+            name: somestuff-camstate-config
+        # Reference images and saved changes. Default: emptyDir (lost on rescheduling).
+        # To keep them, replace the emptyDir block below with the PVC block.
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
+        # - name: data
+        #   persistentVolumeClaim:
+        #     claimName: somestuff-camstate-data

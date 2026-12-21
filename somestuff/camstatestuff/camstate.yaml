@@ -1,0 +1,69 @@
+detector:
+  name: example gate
+  roi: {x0: 478, y0: 844, x1: 646, y1: 952}
+  zones:
+    - {name: left, x0: 478, x1: 562, contrast_open: 40.0, contrast_closed: 80.0, weight: 0.4, decisive: false}
+    - {name: right, x0: 562, x1: 646, contrast_open: 25.0, contrast_closed: 45.0, weight: 0.6, decisive: true}
+  masks:
+    - [[486, 915], [500, 915], [500, 1004], [486, 1004]]
+    - [[528, 915], [546, 915], [546, 1004], [528, 1004]]
+    - [[596, 915], [616, 915], [616, 1004], [596, 1004]]
+    - [[638, 840], [650, 840], [650, 960], [638, 960]]
+  anchors:
+    - {name: left_post, x0: 452, y0: 846, x1: 484, y1: 978}
+    - {name: right_post, x0: 640, y0: 840, x1: 674, y1: 1004}
+  anchor_search_margin: 30
+  bar_rows: [877, 902, 926]
+  top_edge_row: 849
+  segments: 4
+  thresholds:
+    night_saturation: 12.0
+    brightness_min: 6.0
+    brightness_max: 235.0
+    anchor_quality_min: 0.5
+    anchors_good_min: 2
+    shift_max: 20
+    bar_tolerance: 3
+    bar_contrast_min: 40.0
+    canny_low: 30.0
+    canny_high: 90.0
+    edge_tolerance_px: 2
+    edges_open: 0.80
+    edges_closed: 0.93
+    p_closed_min: 0.5
+    p_not_closed_max: 0.3
+
+source:
+  type: hass            # hass | url
+  timeout_s: 10
+  hass:
+    url: http://homeassistant.local:8123
+    entity: camera.example_gate
+    token_file: null    # or CAMSTATE_SOURCE__HASS__TOKEN
+  url:
+    url: http://go2rtc.local:1984/api/frame.jpeg?src=example_gate
+    headers: {}
+    verify_tls: true
+
+service:
+  interval_s: 5
+  debounce: 2           # identical results in a row before a new state is published
+  unknown_after: 3      # consecutive unknown results or errors before "unknown" is published
+  reference_dir: null   # JPEGs of the closed gate
+  save_changes_dir: null
+  save_changes_max: 200
+  heartbeat_file: null  # touched every cycle, for an exec liveness probe
+
+mqtt:
+  enabled: true
+  host: mosquitto.local
+  port: 1883
+  username: null        # password via CAMSTATE_MQTT__PASSWORD
+  tls: false
+  base_topic: camstate
+  object_id: example_gate
+  device_name: Example gate
+  discovery: true
+  discovery_prefix: homeassistant
+  device_class: garage_door
+  diagnostic_measurements: [p_min, p_weighted]
