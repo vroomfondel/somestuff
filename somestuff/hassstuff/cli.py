@@ -10,36 +10,33 @@ import difflib
 import fnmatch
 import json
 import time
-from collections.abc import Callable
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
-from typing import Final
-from typing import Literal
-from typing import NoReturn
+from typing import Annotated, Final, Literal, NoReturn
 
 import httpx
 import typer
 import yaml
 from websockets.exceptions import WebSocketException
 
-from somestuff.hassstuff.client import FALLBACK_URL
-from somestuff.hassstuff.client import TOKEN_FILE_NAME
-from somestuff.hassstuff.client import URL_FILE_NAME
-from somestuff.hassstuff.client import HassConfig
-from somestuff.hassstuff.client import HassConnectionError
-from somestuff.hassstuff.client import HassError
-from somestuff.hassstuff.client import HassRest
-from somestuff.hassstuff.client import HassWebSocket
-from somestuff.hassstuff.client import JsonObject
-from somestuff.hassstuff.client import JsonValue
-from somestuff.hassstuff.client import default_token_file
-from somestuff.hassstuff.client import default_url
-from somestuff.hassstuff.client import load_token
-from somestuff.hassstuff.models import EntityRegistryEntry
-from somestuff.hassstuff.models import State
+from somestuff.hassstuff.client import (
+    FALLBACK_URL,
+    TOKEN_FILE_NAME,
+    URL_FILE_NAME,
+    HassConfig,
+    HassConnectionError,
+    HassError,
+    HassRest,
+    HassWebSocket,
+    JsonObject,
+    JsonValue,
+    default_token_file,
+    default_url,
+    load_token,
+)
+from somestuff.hassstuff.models import EntityRegistryEntry, State
 
 type ConfigKind = Literal["automation", "script"]
 
@@ -353,7 +350,7 @@ def _json_errors(progress: JsonObject) -> Iterator[None]:
     """
     try:
         yield
-    except (typer.Exit, typer.Abort):
+    except typer.Exit, typer.Abort:
         raise
     except typer.BadParameter as err:
         _fail(err.message, err.exit_code, progress, err)
@@ -1669,7 +1666,7 @@ def _reconfigure_subentry(
         if flow_id is not None:
             try:
                 rest.delete(f"{SUBENTRY_FLOW}/{flow_id}")
-            except (HassError, httpx.HTTPError):
+            except HassError, httpx.HTTPError:
                 pass
 
 

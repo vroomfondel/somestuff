@@ -37,7 +37,8 @@ import socketio
 
 # Fields that editMonitor reads from the payload (extracted from server.js 2.4.0).
 # Everything else it silently ignores - a diff on those would forever report "changed".
-EDITABLE_FIELDS: frozenset[str] = frozenset("""
+EDITABLE_FIELDS: frozenset[str] = frozenset(
+    """
     accepted_statuscodes authDomain authMethod authWorkstation basic_auth_pass basic_auth_user
     bearer_token body cacheBust conditions databaseConnectionString databaseQuery description
     dns_resolve_server dns_resolve_type docker_container docker_host domainExpiryNotification
@@ -55,7 +56,8 @@ EDITABLE_FIELDS: frozenset[str] = frozenset("""
     retryOnlyOnStatusCodeFailure saveErrorResponse saveResponse smtpSecurity snmpOid snmpVersion
     subtype system_service_name timeout tlsCa tlsCert tlsKey type upsideDown url
     wsIgnoreSecWebsocketAcceptHeader wsSubprotocol
-    """.split())
+    """.split()
+)
 
 # Only applied on creation. editMonitor doesn't read it - a change would be a silent no-op,
 # so we report it as not applicable instead of as "changed".

@@ -18,11 +18,16 @@ dependencies = { file = ["requirements.txt"] }
 namespaces = true
 include = ["somestuff*"]
 
-[tool.black]
+[tool.ruff]
 line-length = 120
-target-version = ["py313"]
+target-version = "py314"
+extend-exclude = ["nfs-subdir-external-provisioner"]
 
-[tool.isort]
-profile = "black"
-line_length = 120
-known_first_party = ["somestuff"]
+[tool.ruff.format]
+exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["somestuff"]

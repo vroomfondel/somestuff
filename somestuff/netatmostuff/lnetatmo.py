@@ -1220,7 +1220,6 @@ def getStationMinMaxTH(station=None, module=None, home=None):
 # auto-test when executed directly
 
 if __name__ == "__main__":
-
     logging.basicConfig(format="%(name)s - %(levelname)s: %(message)s", level=logging.INFO)
 
     authorization = ClientAuth()  # Test authentication method

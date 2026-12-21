@@ -148,9 +148,9 @@ def print_response(info: dict, idx: int) -> None:
     is_proxy = info["yiaddr"] == "0.0.0.0"
 
     label = f"Proxy DHCP {msg_type}" if is_proxy else f"DHCP {msg_type}"
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print(f"Response #{idx}: {label} from {server_id}")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
 
     if not is_proxy:
         print(f"  Offered IP:    {info['yiaddr']}")

@@ -9,7 +9,7 @@ on:
 
 #on:
 #  workflow_run:
-#    workflows: ["black-lint and static type check"]
+#    workflows: ["ruff-lint and static type check"]
 #    branches: ["main"]
 #    types:
 #      - completed

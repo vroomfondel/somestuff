@@ -466,7 +466,9 @@ class Api:
         ]
         parts.append(
             f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{quoted}"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n".encode() + payload + b"\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n".encode()
+            + payload
+            + b"\r\n"
         )
         parts.append(f"--{boundary}--\r\n".encode())
         r = self.req(

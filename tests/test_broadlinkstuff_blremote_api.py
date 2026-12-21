@@ -124,7 +124,8 @@ def client(config: BlremoteConfig) -> Iterator[TestClient]:
 
 def test_load_config_from_file(tmp_path: Path) -> None:
     path = tmp_path / "blremote.yaml"
-    path.write_text(textwrap.dedent("""
+    path.write_text(
+        textwrap.dedent("""
         blremote:
           rooms:
             lounge:
@@ -135,7 +136,8 @@ def test_load_config_from_file(tmp_path: Path) -> None:
                   actions:
                     "on":  ["send", "Lounge", "cool_23_noflapmove"]
                     "off": ["special", "Lounge", "off"]
-        """))
+        """)
+    )
     cfg = load_config(path)
     assert cfg.command[:3] == ["python3", "-m", "somestuff.broadlinkstuff.broadlinkhelper"]
     assert cfg.rooms["lounge"].appliances["ac"].actions["off"] == ["special", "Lounge", "off"]

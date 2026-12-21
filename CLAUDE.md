@@ -12,10 +12,10 @@ make install            # Creates .venv and installs requirements-dev.txt
 pytest .                # Run all tests
 pytest tests/test_base.py::test_true  # Run single test
 make tcheck             # Type check with mypy (specific modules only)
-make lint               # Format code with black (line length 120)
-make isort              # Sort imports
+make lint               # Format code with ruff (line length 120)
+make isort              # Sort imports with ruff
 
-# Pre-commit checks (runs black --check, mypy, and gitleaks)
+# Pre-commit checks (runs ruff check, ruff format --diff, mypy, and gitleaks)
 make commit-checks      # Run pre-commit on all files
 make gitleaks           # Run gitleaks secret scan on all files
 make prepare            # Run tests + commit-checks
@@ -105,9 +105,9 @@ These subdirectories contain independent Docker image builds with their own `bui
 
 ## Code Style
 
-- Black formatter with 120 character line length
+- Ruff for formatting (line length 120) and import sorting, configured in the root `pyproject.toml`
 - Mypy for static type checking (excludes .venv, tests)
-- Pre-commit hooks: yaml validation, black --check, mypy, gitleaks
+- Pre-commit hooks: yaml validation, ruff check, ruff format --diff, mypy, gitleaks
 - Secret scanning: `.gitleaks.toml` extends the default gitleaks ruleset; allowlists `.venv`, `.mypy_cache`, `.idea`, `__pycache__`, `*local*` files, and `docker-config`
 - Loguru for logging (each package's `configure_logging()` installs the shared format; nothing configures logging at import)
 - No `from __future__ import annotations`: Python 3.14 evaluates annotations lazily; new packages set `requires-python = ">=3.14"`

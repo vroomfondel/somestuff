@@ -1,4 +1,4 @@
-name: black-lint
+name: ruff-lint
 
 on:
   push:
@@ -32,7 +32,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: "linting with black :: check only"
-        run: black --check .
+      - name: "import sorting with ruff :: check only"
+        run: ruff check .
+
+      - name: "formatting with ruff :: check only"
+        run: ruff format --check .
 
 

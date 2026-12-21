@@ -330,7 +330,11 @@ def test_company_apply_reads_legacy_csv(cfg: Config, tmp_path: Path) -> None:
     csv_path.write_text("status,doc_id,entscheidung\nkonflikt,1,ACME\nunbelegt,2,privat\nreview,3,ACME\nauto,4,\n")
     fake = FakePaperless()
     company_apply(
-        cfg, str(csv_path), only_status={"conflict", "unconfirmed"}, pl=fake, companies={"ACME": CompanyRef("o1", "ACME")}  # type: ignore[arg-type]
+        cfg,
+        str(csv_path),
+        only_status={"conflict", "unconfirmed"},
+        pl=fake,
+        companies={"ACME": CompanyRef("o1", "ACME")},  # type: ignore[arg-type]
     )
     assert [c for c in fake.calls if c[1] == "modify_custom_fields"] == [
         ([1], "modify_custom_fields"),

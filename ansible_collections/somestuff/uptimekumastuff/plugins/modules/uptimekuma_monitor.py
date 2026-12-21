@@ -262,6 +262,7 @@ not_applicable:
 """
 
 from ansible.module_utils.basic import AnsibleModule
+
 from somestuff.uptimekumastuff.uptimekuma_client import KumaClient, KumaError
 
 # Ansible option -> Kuma field name. Kuma mixes camelCase and snake_case; the module options

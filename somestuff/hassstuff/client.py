@@ -12,20 +12,15 @@ import ssl
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
-from typing import Final
-from typing import Self
-from typing import cast
-from urllib.parse import urlsplit
-from urllib.parse import urlunsplit
+from typing import Final, Self, cast
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from websockets.exceptions import WebSocketException
-from websockets.sync.client import ClientConnection
-from websockets.sync.client import connect
+from websockets.sync.client import ClientConnection, connect
 
 from somestuff.hassstuff.models import AreaRegistryEntry as AreaRegistryEntry
 from somestuff.hassstuff.models import Context as Context

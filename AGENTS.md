@@ -44,7 +44,7 @@ Add support for stripping guessed source tags to paperlessstuff
 ## Code
 
 - Code comments: one line, only for constraints (what breaks, which version, which upstream bug), no em dashes.
-- Black with line length 120, isort, mypy clean (`make prepare` runs tests and pre-commit).
+- Ruff (format with line length 120, import sorting), mypy clean (`make prepare` runs tests and pre-commit).
 - No `from __future__ import annotations` (Python 3.14).
 - Never add `somestuff/__init__.py` (PEP 420 namespace package).
 - Markdown tables are column-aligned.

@@ -101,7 +101,7 @@ def test_load_plugin_relative_template_dir_anchors_at_plugin(tmp_path: Path) -> 
     (tmp_path / "tpl").mkdir()
     plugin_file = tmp_path / "rel_tpl_plugin.py"
     plugin_file.write_text(
-        "TEMPLATE_DIR = 'tpl'\n" "SUBSCRIPTIONS = ['x/#']\n" "def map_message(topic, payload):\n" "    return None\n"
+        "TEMPLATE_DIR = 'tpl'\nSUBSCRIPTIONS = ['x/#']\ndef map_message(topic, payload):\n    return None\n"
     )
     plugin = load_plugin(plugin_file)
     assert plugin.template_dir == tmp_path / "tpl"

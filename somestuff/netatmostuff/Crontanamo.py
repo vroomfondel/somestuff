@@ -486,7 +486,7 @@ def job(mqttclient: MosquittoClientWrapper) -> None:
 def exc_caught_job_loop(mqttclient: MosquittoClientWrapper, maxtries: int = 10) -> int:
     for i in range(0, maxtries):
         try:
-            logger.debug(f"RUNNING EXCCAUGHT LOOP #{i+1}/{maxtries}")
+            logger.debug(f"RUNNING EXCCAUGHT LOOP #{i + 1}/{maxtries}")
             job(mqttclient=mqttclient)
 
             write_netatmo_credentials_to_shared_file()

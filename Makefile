@@ -12,8 +12,8 @@ SHELL := /usr/bin/bash
 
 help:
 	@printf "\ninstall\n\tinstall requirements\n"
-	@printf "\nisort\n\tmake isort import corrections\n"
-	@printf "\nlint\n\tmake linter check with black\n"
+	@printf "\nisort\n\tsort imports with ruff\n"
+	@printf "\nlint\n\tformat code with ruff\n"
 	@printf "\ntcheck\n\tmake static type checks with mypy\n"
 	@printf "\ngitleaks\n\tscan for hardcoded secrets with gitleaks\n"
 	@printf "\ntests\n\tLaunch tests\n"
@@ -56,7 +56,7 @@ tests: venv
 
 lint: venv
 	@$(venv_activated)
-	black --extend-exclude nfs-subdir-external-provisioner $(ARGS) .
+	ruff format $(ARGS) .
 
 dstart:
 	# map config.local.yaml, gcal credentials, kubeconfig, and ssh keys into container
@@ -76,7 +76,7 @@ dstart:
 
 isort: venv
 	@$(venv_activated)
-	isort .
+	ruff check --select I --fix .
 
 tcheck: venv
 	@$(venv_activated)

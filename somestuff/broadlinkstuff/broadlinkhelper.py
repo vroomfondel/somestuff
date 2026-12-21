@@ -810,7 +810,7 @@ def safe_pulses(data: bytes) -> list[int] | None:
         return None
     try:
         return data_to_pulses(data)
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         return None
 
 
@@ -1470,7 +1470,7 @@ class BroadlinkFleet:
             time.sleep(1)
             try:
                 return dev.check_data()
-            except (e.ReadError, e.StorageError):
+            except e.ReadError, e.StorageError:
                 # Nothing in the buffer yet — the normal case while polling.
                 continue
 
@@ -1521,7 +1521,7 @@ class BroadlinkFleet:
             time.sleep(1)
             try:
                 return dev.check_data()
-            except (e.ReadError, e.StorageError):
+            except e.ReadError, e.StorageError:
                 continue
 
         raise TimeoutError("no RF code received")

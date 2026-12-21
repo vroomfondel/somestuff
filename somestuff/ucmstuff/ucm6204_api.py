@@ -872,7 +872,7 @@ class UCMEventClient:
             raw = ws.recv()
             try:
                 frame = json.loads(raw)
-            except (json.JSONDecodeError, UnicodeDecodeError):
+            except json.JSONDecodeError, UnicodeDecodeError:
                 logger.warning("WS: undecodable frame while awaiting response: %r", raw[:1000])
                 continue
             if isinstance(frame, dict) and frame.get("type") == "response":
@@ -940,7 +940,7 @@ class UCMEventClient:
         """
         try:
             frame = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except json.JSONDecodeError, UnicodeDecodeError:
             logger.warning("WS: undecodable frame (NOT dropped, raw): %r", raw[:1000])
             return
         if not isinstance(frame, dict):

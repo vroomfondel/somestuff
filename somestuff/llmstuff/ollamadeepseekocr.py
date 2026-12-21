@@ -158,7 +158,10 @@ Return ONLY valid JSON:
 }}"""
 
     response = OLLAMA_CLIENT.generate(
-        model="deepseek-r1:latest", prompt=prompt, format="json", stream=False  # oder ein anderes reasoning model
+        model="deepseek-r1:latest",
+        prompt=prompt,
+        format="json",
+        stream=False,  # oder ein anderes reasoning model
     )
 
     if response.response is None:

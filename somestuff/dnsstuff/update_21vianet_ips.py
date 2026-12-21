@@ -212,8 +212,7 @@ def download_and_extract(
     smtp_entries.sort(key=lambda t: ip_network(t[0], strict=False).network_address)
 
     logger.info(
-        f"Extraction complete: {len(all_entries)} IPv4 all, "
-        f"{len(smtp_entries)} IPv4 SMTP, {ipv6_count} IPv6 (skipped)"
+        f"Extraction complete: {len(all_entries)} IPv4 all, {len(smtp_entries)} IPv4 SMTP, {ipv6_count} IPv6 (skipped)"
     )
     return all_entries, smtp_entries
 

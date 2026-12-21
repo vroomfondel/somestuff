@@ -313,7 +313,7 @@ This updates all Docker Hub repos (somestuff, python314-jit, pythonpandasmultiar
 ### GitHub Actions
 - `.github/workflows/buildmultiarchandpush.yml` builds and pushes multi‑arch images. Triggers automatically after a successful mypy/pytest run (only rebuilds sub‑project images when their directory changed). Can also be triggered manually via **Actions → BuildAndPushMultiarch → Run workflow**, where checkboxes let you select which images to build (main somestuff, mosquitto, tang, python314‑jit, pythonpandasmultiarch).
 - `.github/workflows/mypynpytests.yml` runs mypy + pytest.
-- `.github/workflows/checkblack.yml` checks code style.
+- `.github/workflows/checkruff.yml` checks code style.
 - `.github/workflows/update-clone-badge.yml` updates the clones badge.
 
 

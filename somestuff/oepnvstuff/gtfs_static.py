@@ -342,7 +342,7 @@ def _read_meta(target: str) -> dict[str, str]:
     try:
         with open(_meta_path(target), "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return {}
     return {k: v for k, v in data.items() if isinstance(v, str)} if isinstance(data, dict) else {}
 
@@ -507,7 +507,7 @@ def _read_matched_stops(
             try:
                 lat = float(row.get("stop_lat", ""))
                 lon = float(row.get("stop_lon", ""))
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 lat = lon = None
             if near:
                 if lat is None or lon is None:

@@ -175,7 +175,7 @@ def format_event_time(event: dict) -> str:
         s = datetime.fromisoformat(start_dt).strftime("%H:%M")
         e = datetime.fromisoformat(end_dt).strftime("%H:%M")
         return f"{s} - {e}"
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return "Unknown time"
 
 

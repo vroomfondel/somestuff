@@ -109,7 +109,7 @@ def decode_words(value: str | Header | None) -> str:
     text = re.sub(r"\r?\n(?=[ \t])", "", _fix_8bit(str(value)))
     try:
         return str(make_header(decode_header(text)))
-    except (LookupError, UnicodeDecodeError, ValueError):
+    except LookupError, UnicodeDecodeError, ValueError:
         return text
 
 

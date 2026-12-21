@@ -415,7 +415,7 @@ def retry_wait_seconds(response: requests.Response, attempt: int) -> float:
         except ValueError:
             try:
                 hint = (parsedate_to_datetime(header) - datetime.now(UTC)).total_seconds()
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 hint = 0.0
     else:
         match = _BODY_RETRY_AFTER_RE.search(response.text)
@@ -619,7 +619,7 @@ def load_pull_credentials(core: client.CoreV1Api, namespace: str, secret_names: 
 
         try:
             parsed = cast(DockerConfig, json.loads(base64.b64decode(raw)))
-        except (ValueError, json.JSONDecodeError):
+        except ValueError, json.JSONDecodeError:
             continue
 
         auth.by_registry.update(parse_docker_auths(parsed))
@@ -646,7 +646,7 @@ def parse_docker_auths(config_json: DockerConfig) -> dict[str, tuple[str, str]]:
             try:
                 decoded = base64.b64decode(encoded).decode()
                 username, _, password = decoded.partition(":")
-            except (ValueError, UnicodeDecodeError):
+            except ValueError, UnicodeDecodeError:
                 continue
         if username and password:
             found[registry] = (username, password)
@@ -1247,9 +1247,7 @@ def main(
     unknown = [item for item in findings if item.status == DriftStatus.UNKNOWN]
 
     console.print(
-        f"{len(findings)} containers checked, "
-        f"[bold red]{len(stale)} stale[/], "
-        f"[yellow]{len(unknown)} unclear[/]"
+        f"{len(findings)} containers checked, [bold red]{len(stale)} stale[/], [yellow]{len(unknown)} unclear[/]"
     )
 
     if fix_command and stale:

@@ -251,7 +251,9 @@ def parse_realtime(data: bytes, target_trip_ids: set[str], target_route_ids: set
                 txt = (
                     alert.header_text.translation[0].text
                     if alert.header_text.translation
-                    else alert.description_text.translation[0].text if alert.description_text.translation else ""
+                    else alert.description_text.translation[0].text
+                    if alert.description_text.translation
+                    else ""
                 )
                 alerts.append(ServiceAlert(entity=ie.route_id or ie.trip.trip_id, text=txt))
                 break

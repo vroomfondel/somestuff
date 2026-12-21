@@ -13,20 +13,20 @@ import httpx
 import pytest
 import typer
 from typer.testing import CliRunner
-from websockets.exceptions import ConnectionClosedError
-from websockets.exceptions import ConnectionClosedOK
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 
-from somestuff.hassstuff import cli
-from somestuff.hassstuff import client
-from somestuff.hassstuff.client import FALLBACK_URL
-from somestuff.hassstuff.client import TOKEN_FILE_NAME
-from somestuff.hassstuff.client import URL_FILE_NAME
-from somestuff.hassstuff.client import HassConfig
-from somestuff.hassstuff.client import HassConnectionError
-from somestuff.hassstuff.client import HassError
-from somestuff.hassstuff.client import HassRest
-from somestuff.hassstuff.client import HassTimeoutError
-from somestuff.hassstuff.client import HassWebSocket
+from somestuff.hassstuff import cli, client
+from somestuff.hassstuff.client import (
+    FALLBACK_URL,
+    TOKEN_FILE_NAME,
+    URL_FILE_NAME,
+    HassConfig,
+    HassConnectionError,
+    HassError,
+    HassRest,
+    HassTimeoutError,
+    HassWebSocket,
+)
 
 CONFIG = HassConfig(url="http://ha.test:8123", token="secret")
 
@@ -951,8 +951,7 @@ def test_ws_typed_wrappers_check_shape(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_real_loopback_roundtrip_events_and_drop() -> None:
     """End to end against a real websockets server on 127.0.0.1 (ephemeral port)."""
-    from websockets.sync.server import ServerConnection
-    from websockets.sync.server import serve
+    from websockets.sync.server import ServerConnection, serve
 
     handlers: list[ServerConnection] = []
 

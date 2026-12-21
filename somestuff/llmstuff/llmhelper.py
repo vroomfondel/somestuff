@@ -137,7 +137,8 @@ def request_gemini[T](
     grounding_tool: google.genai.types.Tool = google.genai.types.Tool(google_search=google.genai.types.GoogleSearch())
 
     thinking_config: google.genai.types.ThinkingConfig = google.genai.types.ThinkingConfig(
-        thinking_budget=-1, include_thoughts=True  # 8192,
+        thinking_budget=-1,
+        include_thoughts=True,  # 8192,
     )  # turn-off thinking: budget=0, dynamic thinking: budget=-1
 
     # google.genai.errors.ClientError: 400 INVALID_ARGUMENT.
@@ -279,9 +280,7 @@ def do_test_reqest() -> None:
     # rawresponse: BetaMessage
     rawresponse_google: GenerateContentResponse
 
-    prompt1: str = (
-        "List 3 popular cookie recipes, and include the amounts of ingredients. Make an estimation of on how many websites this recipe is shared."
-    )
+    prompt1: str = "List 3 popular cookie recipes, and include the amounts of ingredients. Make an estimation of on how many websites this recipe is shared."
     prompt2: str = "That is quite ok, but now make those recipes halloween-style."
 
     system_prompt: str | None = (
@@ -326,10 +325,10 @@ def do_test_reqest() -> None:
             logger.debug(f"{type(recipelist)=}\n{recipelist}")
         else:
             for recipe in recipelist.recipes:
-                logger.debug(f"{"*" * 10}")
+                logger.debug(f"{'*' * 10}")
                 logger.debug(get_pretty_dict_json_no_sort(recipe.model_dump()))
 
-        logger.debug(f"\n\t{"*" * 30}\n")
+        logger.debug(f"\n\t{'*' * 30}\n")
 
         if not history:
             history = []
@@ -363,9 +362,7 @@ def do_test_image_request() -> None:
     # rawresponse: BetaMessage
     rawresponse_google: GenerateContentResponse
 
-    prompt: str = (
-        "Describe the image in detail. Include information about the objects, scene, colors, time of day, setting, and any text content. If the image contains a receipt, list the items, amounts and prices on the receipt."
-    )
+    prompt: str = "Describe the image in detail. Include information about the objects, scene, colors, time of day, setting, and any text content. If the image contains a receipt, list the items, amounts and prices on the receipt."
     system_prompt: str | None = (
         "You are a some kind of a naughty minded pirate and include some awfull jokes and some pirate-speak into your answers."
     )
@@ -389,9 +386,9 @@ def do_test_image_request() -> None:
     imagedescription, thoughts, rawresponse_google = request_ai(airequest=airequest)  # type: ignore  # TODO HT20251126 make it properly typed
 
     logger.debug(rawresponse_google)
-    logger.debug(f"{"*"*40}")
+    logger.debug(f"{'*' * 40}")
     logger.debug(thoughts)
-    logger.debug(f"{"*"*40}")
+    logger.debug(f"{'*' * 40}")
     logger.debug(get_pretty_dict_json_no_sort(imagedescription.model_dump()))  # type: ignore  # TODO HT20251126 make it properly typed
 
     # {

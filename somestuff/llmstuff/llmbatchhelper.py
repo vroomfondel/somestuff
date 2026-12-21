@@ -122,7 +122,6 @@ job_name = "YOUR_BATCH_JOB_NAME"
 batch_job = client.batches.get(name=job_name)
 
 if batch_job.state.name == "JOB_STATE_SUCCEEDED":  # type: ignore
-
     # If batch job was created with a file
     if batch_job.dest and batch_job.dest.file_name:
         # Results are in a file
@@ -140,7 +139,7 @@ if batch_job.state.name == "JOB_STATE_SUCCEEDED":  # type: ignore
         # Results are inline
         print("Results are inline:")
         for i, inline_response in enumerate(batch_job.dest.inlined_responses):
-            print(f"Response {i+1}:")
+            print(f"Response {i + 1}:")
             if inline_response.response:
                 # Accessing response, structure may vary.
                 try:

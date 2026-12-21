@@ -245,7 +245,7 @@ def describe_private_key(value: str | None) -> str | None:
         return None
     try:
         key = serialization.load_pem_private_key(base64.b64decode(value), password=None)
-    except (ValueError, TypeError, UnsupportedAlgorithm):
+    except ValueError, TypeError, UnsupportedAlgorithm:
         return _describe_undecodable(value)
     public_der = key.public_key().public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
