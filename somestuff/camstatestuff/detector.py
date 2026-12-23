@@ -237,10 +237,16 @@ def _marker_contrast(gray: Gray, marker: Marker, margin: int, tolerance: int) ->
     return best
 
 
-def _marker_scores(gray: Gray, config: DetectorConfig) -> tuple[dict[str, float], dict[str, float]]:
-    """Contrast per marker and mean contrast per zone that holds at least one measurable marker."""
+def _marker_scores(
+    gray: Gray, config: DetectorConfig
+) -> tuple[dict[str, float], dict[str, float], dict[str, list[str]]]:
+    """Contrast per marker, mean contrast per zone with measurable markers, and too bright markers per zone.
+
+    A zone with a marker above ``marker_contrast_max`` gets no mean: foil is never that bright, a lamp is.
+    """
     per_marker: dict[str, float] = {}
     per_zone: dict[str, list[float]] = {}
+    glare: dict[str, list[str]] = {}
     t = config.thresholds
     for marker in config.markers:
         value = _marker_contrast(gray, marker, t.marker_margin, t.marker_tolerance)
@@ -249,8 +255,11 @@ def _marker_scores(gray: Gray, config: DetectorConfig) -> tuple[dict[str, float]
             continue
         center = (marker.x0 + marker.x1) // 2
         zone = next(z for z in config.zones if z.x0 <= center < z.x1)
+        if t.marker_contrast_max is not None and value > t.marker_contrast_max:
+            glare.setdefault(zone.name, []).append(marker.name)
         per_zone.setdefault(zone.name, []).append(value)
-    return per_marker, {name: float(numpy.mean(values)) for name, values in per_zone.items()}
+    means = {name: float(numpy.mean(values)) for name, values in per_zone.items() if name not in glare}
+    return per_marker, means, glare
 
 
 def build_references(images: Sequence[Image], config: DetectorConfig) -> References:
@@ -376,8 +385,9 @@ def evaluate(image: Image, config: DetectorConfig, references: References) -> Re
 
     measured = {z.name: scores[z.name].p for z in config.zones if scores[z.name].p != MISSING}
     by_marker = False
+    glare: dict[str, list[str]] = {}
     if night and config.markers:
-        per_marker, per_zone = _marker_scores(gray, config)
+        per_marker, per_zone, glare = _marker_scores(gray, config)
         for name, value in per_marker.items():
             mw[f"marker_{name}"] = value
         for name, value in per_zone.items():
@@ -398,6 +408,8 @@ def evaluate(image: Image, config: DetectorConfig, references: References) -> Re
     )
     if by_marker:
         source += " (night markers)"
+    if glare:
+        source += f" (marker too bright: {', '.join(n for names in glare.values() for n in names)})"
     decisive = [z for z in config.zones if z.decisive]
     open_zones = [z.name for z in decisive if z.name in measured and measured[z.name] <= t.p_not_closed_max]
     if open_zones:

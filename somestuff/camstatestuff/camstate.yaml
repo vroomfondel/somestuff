@@ -41,6 +41,7 @@ detector:
     marker_tolerance: 3
     marker_contrast_open: 10.0
     marker_contrast_closed: 22.0
+    marker_contrast_max: 120.0
 
 source:
   type: hass            # hass | url

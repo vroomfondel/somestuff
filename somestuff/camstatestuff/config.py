@@ -80,6 +80,7 @@ class Thresholds(_Model):
     marker_tolerance: Annotated[int, Field(ge=0)] = 3
     marker_contrast_open: float = 15.0
     marker_contrast_closed: float = 30.0
+    marker_contrast_max: float | None = None
 
     @model_validator(mode="after")
     def _ordered(self) -> Self:
@@ -87,6 +88,8 @@ class Thresholds(_Model):
             raise ValueError("edges_closed must be greater than edges_open")
         if self.marker_contrast_closed <= self.marker_contrast_open:
             raise ValueError("marker_contrast_closed must be greater than marker_contrast_open")
+        if self.marker_contrast_max is not None and self.marker_contrast_max <= self.marker_contrast_closed:
+            raise ValueError("marker_contrast_max must be greater than marker_contrast_closed")
         if self.p_not_closed_max >= self.p_closed_min:
             raise ValueError("p_not_closed_max must be smaller than p_closed_min")
         return self

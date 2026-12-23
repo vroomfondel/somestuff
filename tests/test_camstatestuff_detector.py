@@ -299,3 +299,22 @@ def test_night_marker_tolerance_bounds_the_search() -> None:
     result = detector.evaluate(far, config, references)
     assert result.state == detector.NOT_CLOSED, result.reason
     assert result.measurements["markers_right"] < 10
+
+
+def test_night_marker_above_the_maximum_does_not_score_its_zone() -> None:
+    image = _night_scene(("l1", "r1", "r2"))
+    image[84:87, 152:162] = 250
+    references = detector.build_references([], _config())
+    unbounded = detector.evaluate(image, _marker_config(), references)
+    assert unbounded.state == detector.CLOSED
+    result = detector.evaluate(image, _marker_config(marker_contrast_max=150.0), references)
+    assert result.state == detector.NOT_CLOSED, result.reason
+    assert "marker too bright: r1" in result.reason
+    assert result.measurements["marker_r1"] > 150
+    assert result.measurements["markers_right"] == detector.MISSING
+    assert result.measurements["p_left"] == pytest.approx(1.0)
+
+
+def test_marker_maximum_is_validated() -> None:
+    with pytest.raises(ValueError, match="marker_contrast_max"):
+        _marker_config(marker_contrast_closed=30.0, marker_contrast_max=30.0)
