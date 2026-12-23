@@ -4,6 +4,6 @@ OpenCV detector (anchor alignment, zone scores, boolean decision rule), YAML con
 file, a Typer CLI for data collection and evaluation, and a poll service that publishes the state over MQTT.
 """
 
-__version__ = "0.0.2"
+__version__ = "0.0.3"
 
 __all__ = ["__version__"]

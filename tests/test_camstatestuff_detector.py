@@ -265,3 +265,37 @@ def test_marker_config_is_validated() -> None:
         DetectorConfig.model_validate(data)
     with pytest.raises(ValueError, match="marker_contrast_closed"):
         _marker_config(marker_contrast_open=30.0, marker_contrast_closed=30.0)
+
+
+def _night_anchor_scene(lit: tuple[str, ...], anchor_shift: tuple[int, int] = (0, 0)) -> detector.Image:
+    image = _night_scene(lit)
+    rng = numpy.random.default_rng(11)
+    dx, dy = anchor_shift
+    for anchor in _config().anchors:
+        height, width = anchor.y1 - anchor.y0, anchor.x1 - anchor.x0
+        texture = numpy.repeat(rng.integers(20, 200, size=(height, width, 1), dtype=numpy.uint8), 3, axis=2)
+        image[anchor.y0 + dy : anchor.y1 + dy, anchor.x0 + dx : anchor.x1 + dx] = texture
+    return image
+
+
+def test_night_markers_ignore_the_anchor_shift() -> None:
+    config = _marker_config()
+    lit = ("l1", "r1", "r2")
+    references = detector.build_references([_night_anchor_scene(lit) for _ in range(3)], config)
+    assert "night" in references.groups
+    result = detector.evaluate(_night_anchor_scene(lit, anchor_shift=(6, -5)), config, references)
+    assert result.measurements["shift_x"] == 6
+    assert result.measurements["shift_y"] == -5
+    assert result.state == detector.CLOSED, result.reason
+    assert result.measurements["markers_right"] > 60
+
+
+def test_night_marker_tolerance_bounds_the_search() -> None:
+    config = _marker_config(marker_tolerance=3)
+    near = numpy.roll(_night_scene(("l1", "r1", "r2")), (2, -2), axis=(0, 1))
+    far = numpy.roll(_night_scene(("l1", "r1", "r2")), (9, 0), axis=(0, 1))
+    references = detector.build_references([], config)
+    assert detector.evaluate(near, config, references).state == detector.CLOSED
+    result = detector.evaluate(far, config, references)
+    assert result.state == detector.NOT_CLOSED, result.reason
+    assert result.measurements["markers_right"] < 10

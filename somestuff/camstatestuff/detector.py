@@ -213,23 +213,37 @@ def _bar_measurement(crop: Gray, mask: Gray, config: DetectorConfig) -> tuple[li
     return per_bar, float(numpy.median(top)) if len(top) >= 2 else MISSING
 
 
-def _marker_contrast(gray: Gray, marker: Marker, dx: int, dy: int, margin: int) -> float:
-    """Brightest part of the marker rectangle minus the median of the rows directly above and below it."""
-    x0, x1 = marker.x0 + dx, marker.x1 + dx
-    y0, y1 = marker.y0 + dy, marker.y1 + dy
-    if x0 < 0 or y0 - margin < 0 or x1 > gray.shape[1] or y1 + margin > gray.shape[0]:
+def _marker_contrast(gray: Gray, marker: Marker, margin: int, tolerance: int) -> float:
+    """Brightest part of the marker rectangle minus the median of the rows directly above and below it.
+
+    Measured at the nominal position, best of all shifts up to ``tolerance`` pixels. The anchor shift is not applied:
+    template matching locks onto arbitrary offsets in dark frames, where the markers are the only structure left.
+    """
+    if (
+        marker.x0 - tolerance < 0
+        or marker.y0 - tolerance - margin < 0
+        or marker.x1 + tolerance > gray.shape[1]
+        or marker.y1 + tolerance + margin > gray.shape[0]
+    ):
         return MISSING
-    inner = gray[y0:y1, x0:x1]
-    ring = numpy.concatenate([gray[y0 - margin : y0, x0:x1].ravel(), gray[y1 : y1 + margin, x0:x1].ravel()])
-    return float(numpy.percentile(inner, 98)) - float(numpy.median(ring))
+    best = MISSING
+    for oy in range(-tolerance, tolerance + 1):
+        y0, y1 = marker.y0 + oy, marker.y1 + oy
+        for ox in range(-tolerance, tolerance + 1):
+            x0, x1 = marker.x0 + ox, marker.x1 + ox
+            inner = gray[y0:y1, x0:x1]
+            ring = numpy.concatenate([gray[y0 - margin : y0, x0:x1].ravel(), gray[y1 : y1 + margin, x0:x1].ravel()])
+            best = max(best, float(numpy.percentile(inner, 98)) - float(numpy.median(ring)))
+    return best
 
 
-def _marker_scores(gray: Gray, config: DetectorConfig, dx: int, dy: int) -> tuple[dict[str, float], dict[str, float]]:
+def _marker_scores(gray: Gray, config: DetectorConfig) -> tuple[dict[str, float], dict[str, float]]:
     """Contrast per marker and mean contrast per zone that holds at least one measurable marker."""
     per_marker: dict[str, float] = {}
     per_zone: dict[str, list[float]] = {}
+    t = config.thresholds
     for marker in config.markers:
-        value = _marker_contrast(gray, marker, dx, dy, config.thresholds.marker_margin)
+        value = _marker_contrast(gray, marker, t.marker_margin, t.marker_tolerance)
         per_marker[marker.name] = value
         if value == MISSING:
             continue
@@ -363,7 +377,7 @@ def evaluate(image: Image, config: DetectorConfig, references: References) -> Re
     measured = {z.name: scores[z.name].p for z in config.zones if scores[z.name].p != MISSING}
     by_marker = False
     if night and config.markers:
-        per_marker, per_zone = _marker_scores(gray, config, dx, dy)
+        per_marker, per_zone = _marker_scores(gray, config)
         for name, value in per_marker.items():
             mw[f"marker_{name}"] = value
         for name, value in per_zone.items():
@@ -420,7 +434,7 @@ def draw_overlay(image: Image, config: DetectorConfig, result: Result | None = N
     for y in config.bar_rows:
         cv2.line(out, (roi.x0 + dx, y + dy), (roi.x1 + dx, y + dy), (0, 255, 0), 1)
     for marker in config.markers:
-        cv2.rectangle(out, (marker.x0 + dx, marker.y0 + dy), (marker.x1 + dx, marker.y1 + dy), (255, 255, 0), 1)
+        cv2.rectangle(out, (marker.x0, marker.y0), (marker.x1, marker.y1), (255, 255, 0), 1)
     if config.top_edge_row is not None:
         top = config.top_edge_row + dy
         cv2.line(out, (roi.x0 + dx, top), (roi.x1 + dx, top), (255, 0, 255), 1)

@@ -55,6 +55,7 @@ data:
         p_closed_min: 0.5
         p_not_closed_max: 0.3
         marker_margin: 4
+        marker_tolerance: 3
         marker_contrast_open: 10.0
         marker_contrast_closed: 22.0
 

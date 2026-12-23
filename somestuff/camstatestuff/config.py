@@ -77,6 +77,7 @@ class Thresholds(_Model):
     p_closed_min: float
     p_not_closed_max: float
     marker_margin: Annotated[int, Field(ge=1)] = 4
+    marker_tolerance: Annotated[int, Field(ge=0)] = 3
     marker_contrast_open: float = 15.0
     marker_contrast_closed: float = 30.0
 
