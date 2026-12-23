@@ -23,7 +23,8 @@ For every frame:
    - *contrast*: mean contrast of the expected bright horizontal lines (`bar_rows`) and the top edge (`top_edge_row`) at their expected image rows;
    - *edges* (needs references): similarity of the Canny edge image to the closed references (masked, `edge_tolerance_px` shift tolerance, F1 of precision and coverage).
 6. **Scale per zone:** both are mapped linearly to 0 ("open") .. 1 ("closed") (`contrast_open`/`contrast_closed` per zone, `edges_open`/`edges_closed` global); the smaller one is the zone score `p_<zone>`.
-7. **Decide:**
+7. **Night markers (optional):** on night frames each `markers` rectangle is measured as its brightest part (98th percentile) minus the median of the `marker_margin` rows directly above and below it. The mean over the markers of a zone is mapped linearly to 0 .. 1 (`marker_contrast_open`/`marker_contrast_closed`) and replaces `p_<zone>` when it is larger; the reason then ends in `(night markers)`. In full darkness the bars carry no contrast, while foil on the leaf still reflects the camera's infrared light. Day frames ignore the markers.
+8. **Decide:**
 
 | State        | Condition                                                                   |
 |--------------|-----------------------------------------------------------------------------|
@@ -70,11 +71,12 @@ Mappings are merged key by key; **lists are replaced, not merged element-wise**.
 | `bar_rows`             | Image rows of the expected bright horizontal lines (any number)                                                                                            |
 | `top_edge_row`         | Image row of the leaf's top edge, or null                                                                                                                  |
 | `segments`             | Column segments for the bar measurement (median over segments)                                                                                             |
+| `markers[]`            | Night-only spots `name,x0,y0,x1,y1` (retroreflective foil on the leaf); each belongs to the zone that holds its centre x; empty list disables them         |
 | `thresholds`           | See below                                                                                                                                                  |
 
-Thresholds: `night_saturation`, `brightness_min`, `brightness_max`, `anchor_quality_min` (correlation of one anchor), `anchors_good_min`, `shift_max` (px), `bar_tolerance` (px around the expected row), `bar_contrast_min` (a bar counts as found), `canny_low`, `canny_high`, `edge_tolerance_px`, `edges_open`, `edges_closed`, `p_closed_min`, `p_not_closed_max`.
+Thresholds: `night_saturation`, `brightness_min`, `brightness_max`, `anchor_quality_min` (correlation of one anchor), `anchors_good_min`, `shift_max` (px), `bar_tolerance` (px around the expected row), `bar_contrast_min` (a bar counts as found), `canny_low`, `canny_high`, `edge_tolerance_px`, `edges_open`, `edges_closed`, `p_closed_min`, `p_not_closed_max`, `marker_margin` (px, default 4), `marker_contrast_open` (default 15), `marker_contrast_closed` (default 30).
 
-Measurements: `brightness`, `saturation`, `shift_x`, `shift_y`, `anchor_quality`, `anchors_good`, `edge_similarity`, `bars_found`, `bar_contrast_<i>`, `top_edge_contrast`, per zone `contrast_<zone>`, `edges_<zone>`, `p_<zone>`, plus `p_min` and `p_weighted`. `-1` means "not measured".
+Measurements: `brightness`, `saturation`, `shift_x`, `shift_y`, `anchor_quality`, `anchors_good`, `edge_similarity`, `bars_found`, `bar_contrast_<i>`, `top_edge_contrast`, per zone `contrast_<zone>`, `edges_<zone>`, `p_<zone>`, with markers `marker_<name>` and `markers_<zone>`, plus `p_min` and `p_weighted`. `-1` means "not measured".
 
 ## Commands
 

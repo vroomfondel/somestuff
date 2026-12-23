@@ -3,7 +3,8 @@
 Pure OpenCV, no network and no CLI. Per frame: align on fixed anchors, cut the gate-leaf ROI with masks, score each
 zone from 0 ("open") to 1 ("closed") from bar contrast and, with references, edge similarity to closed frames, then
 apply a boolean rule: ``closed`` needs every zone at ``p_closed_min`` or above, ``not_closed`` follows as soon as a
-decisive zone is at ``p_not_closed_max`` or below, everything else is ``unknown``.
+decisive zone is at ``p_not_closed_max`` or below, everything else is ``unknown``. On night frames, bright spots at
+configured ``markers`` (retroreflective foil on the leaf) can raise a zone score that the bars no longer carry.
 """
 
 from collections.abc import Sequence
@@ -14,7 +15,7 @@ import cv2
 import numpy
 import numpy.typing
 
-from somestuff.camstatestuff.config import Anchor, DetectorConfig, Zone
+from somestuff.camstatestuff.config import Anchor, DetectorConfig, Marker, Zone
 
 type Image = numpy.typing.NDArray[numpy.uint8]
 type Gray = numpy.typing.NDArray[numpy.uint8]
@@ -212,6 +213,32 @@ def _bar_measurement(crop: Gray, mask: Gray, config: DetectorConfig) -> tuple[li
     return per_bar, float(numpy.median(top)) if len(top) >= 2 else MISSING
 
 
+def _marker_contrast(gray: Gray, marker: Marker, dx: int, dy: int, margin: int) -> float:
+    """Brightest part of the marker rectangle minus the median of the rows directly above and below it."""
+    x0, x1 = marker.x0 + dx, marker.x1 + dx
+    y0, y1 = marker.y0 + dy, marker.y1 + dy
+    if x0 < 0 or y0 - margin < 0 or x1 > gray.shape[1] or y1 + margin > gray.shape[0]:
+        return MISSING
+    inner = gray[y0:y1, x0:x1]
+    ring = numpy.concatenate([gray[y0 - margin : y0, x0:x1].ravel(), gray[y1 : y1 + margin, x0:x1].ravel()])
+    return float(numpy.percentile(inner, 98)) - float(numpy.median(ring))
+
+
+def _marker_scores(gray: Gray, config: DetectorConfig, dx: int, dy: int) -> tuple[dict[str, float], dict[str, float]]:
+    """Contrast per marker and mean contrast per zone that holds at least one measurable marker."""
+    per_marker: dict[str, float] = {}
+    per_zone: dict[str, list[float]] = {}
+    for marker in config.markers:
+        value = _marker_contrast(gray, marker, dx, dy, config.thresholds.marker_margin)
+        per_marker[marker.name] = value
+        if value == MISSING:
+            continue
+        center = (marker.x0 + marker.x1) // 2
+        zone = next(z for z in config.zones if z.x0 <= center < z.x1)
+        per_zone.setdefault(zone.name, []).append(value)
+    return per_marker, {name: float(numpy.mean(values)) for name, values in per_zone.items()}
+
+
 def build_references(images: Sequence[Image], config: DetectorConfig) -> References:
     """Build anchor templates and reference edges from closed frames, split by day and night; empty input is allowed."""
     grays: dict[str, list[Gray]] = {"day": [], "night": []}
@@ -251,9 +278,14 @@ def _base_measurements(config: DetectorConfig) -> dict[str, float]:
     for i in range(1, len(config.bar_rows) + 1):
         base[f"bar_contrast_{i}"] = MISSING
     base["top_edge_contrast"] = MISSING
+    for marker in config.markers:
+        base[f"marker_{marker.name}"] = MISSING
+    marker_zones = {z.name for z in config.zones for m in config.markers if z.x0 <= (m.x0 + m.x1) // 2 < z.x1}
     for zone in config.zones:
         base[f"contrast_{zone.name}"] = MISSING
         base[f"edges_{zone.name}"] = MISSING
+        if zone.name in marker_zones:
+            base[f"markers_{zone.name}"] = MISSING
         base[f"p_{zone.name}"] = MISSING
     base["p_min"] = MISSING
     base["p_weighted"] = MISSING
@@ -329,6 +361,18 @@ def evaluate(image: Image, config: DetectorConfig, references: References) -> Re
         mw[f"p_{zone.name}"] = score.p
 
     measured = {z.name: scores[z.name].p for z in config.zones if scores[z.name].p != MISSING}
+    by_marker = False
+    if night and config.markers:
+        per_marker, per_zone = _marker_scores(gray, config, dx, dy)
+        for name, value in per_marker.items():
+            mw[f"marker_{name}"] = value
+        for name, value in per_zone.items():
+            mw[f"markers_{name}"] = value
+            p_marker = _ramp(value, t.marker_contrast_open, t.marker_contrast_closed)
+            if p_marker > measured.get(name, MISSING):
+                measured[name] = p_marker
+                mw[f"p_{name}"] = p_marker
+                by_marker = True
     if len(measured) == len(config.zones):
         mw["p_min"] = min(measured.values())
         weight = sum(z.weight for z in config.zones)
@@ -338,6 +382,8 @@ def evaluate(image: Image, config: DetectorConfig, references: References) -> Re
     source = (
         "" if all(s.edges != MISSING for s in scores.values() if s.p != MISSING) else " (no reference, contrast only)"
     )
+    if by_marker:
+        source += " (night markers)"
     decisive = [z for z in config.zones if z.decisive]
     open_zones = [z.name for z in decisive if z.name in measured and measured[z.name] <= t.p_not_closed_max]
     if open_zones:
@@ -373,6 +419,8 @@ def draw_overlay(image: Image, config: DetectorConfig, result: Result | None = N
         cv2.rectangle(out, (anchor.x0 + dx, anchor.y0 + dy), (anchor.x1 + dx, anchor.y1 + dy), (255, 128, 0), 1)
     for y in config.bar_rows:
         cv2.line(out, (roi.x0 + dx, y + dy), (roi.x1 + dx, y + dy), (0, 255, 0), 1)
+    for marker in config.markers:
+        cv2.rectangle(out, (marker.x0 + dx, marker.y0 + dy), (marker.x1 + dx, marker.y1 + dy), (255, 255, 0), 1)
     if config.top_edge_row is not None:
         top = config.top_edge_row + dy
         cv2.line(out, (roi.x0 + dx, top), (roi.x1 + dx, top), (255, 0, 255), 1)

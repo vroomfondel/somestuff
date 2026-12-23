@@ -191,3 +191,77 @@ def test_decode_image_roundtrip_and_error() -> None:
     assert detector.decode_image(buffer.tobytes()).shape == (HEIGHT, WIDTH, 3)
     with pytest.raises(ValueError):
         detector.decode_image(b"not an image")
+
+
+MARKERS = [
+    {"name": "l1", "x0": 70, "y0": 83, "x1": 84, "y1": 88},
+    {"name": "r1", "x0": 150, "y0": 83, "x1": 164, "y1": 88},
+    {"name": "r2", "x0": 190, "y0": 108, "x1": 204, "y1": 113},
+]
+
+
+def _marker_config(**thresholds: float) -> DetectorConfig:
+    data = _config().model_dump()
+    data["markers"] = MARKERS
+    data["thresholds"].update(thresholds)
+    return DetectorConfig.model_validate(data)
+
+
+def _night_scene(lit: tuple[str, ...]) -> detector.Image:
+    rng = numpy.random.default_rng(3)
+    image = numpy.repeat(rng.integers(8, 14, size=(HEIGHT, WIDTH, 1), dtype=numpy.uint8), 3, axis=2)
+    for marker in MARKERS:
+        if marker["name"] in lit:
+            image[int(marker["y0"]) + 1 : int(marker["y1"]) - 1, int(marker["x0"]) + 2 : int(marker["x1"]) - 2] = 90
+    return image
+
+
+def test_night_markers_in_all_zones_are_closed() -> None:
+    config = _marker_config()
+    result = detector.evaluate(_night_scene(("l1", "r1", "r2")), config, detector.build_references([], config))
+    assert result.night
+    assert result.state == detector.CLOSED, result.reason
+    assert "night markers" in result.reason
+    assert result.measurements["marker_r1"] > 60
+    assert result.measurements["markers_right"] > 60
+    assert result.measurements["p_right"] == pytest.approx(1.0)
+
+
+def test_night_markers_missing_in_decisive_zone_is_not_closed() -> None:
+    config = _marker_config()
+    result = detector.evaluate(_night_scene(("l1",)), config, detector.build_references([], config))
+    assert result.state == detector.NOT_CLOSED, result.reason
+    assert result.measurements["p_left"] == pytest.approx(1.0)
+    assert result.measurements["markers_right"] < 10
+    assert result.measurements["p_right"] <= 0.3
+
+
+def test_night_marker_score_is_the_zone_mean() -> None:
+    config = _marker_config(marker_contrast_open=20.0, marker_contrast_closed=100.0)
+    result = detector.evaluate(_night_scene(("l1", "r1")), config, detector.build_references([], config))
+    mw = result.measurements
+    assert mw["markers_right"] == pytest.approx((mw["marker_r1"] + mw["marker_r2"]) / 2)
+    assert 0.0 < mw["p_right"] < 0.5
+
+
+def test_markers_are_ignored_by_day() -> None:
+    config = _marker_config()
+    plain = _config()
+    for scene in (_scene(), _scene(right_closed=False, seed=9)):
+        with_markers = detector.evaluate(scene, config, detector.build_references([], config))
+        without = detector.evaluate(scene, plain, detector.build_references([], plain))
+        assert not with_markers.night
+        assert with_markers.state == without.state
+        assert with_markers.measurements["marker_r1"] == detector.MISSING
+        assert with_markers.measurements["markers_right"] == detector.MISSING
+        assert with_markers.measurements["p_right"] == without.measurements["p_right"]
+        assert "marker_r1" not in without.measurements
+
+
+def test_marker_config_is_validated() -> None:
+    data = _config().model_dump()
+    data["markers"] = [{"name": "far", "x0": 240, "y0": 83, "x1": 250, "y1": 88}]
+    with pytest.raises(ValueError, match="lies in no zone"):
+        DetectorConfig.model_validate(data)
+    with pytest.raises(ValueError, match="marker_contrast_closed"):
+        _marker_config(marker_contrast_open=30.0, marker_contrast_closed=30.0)

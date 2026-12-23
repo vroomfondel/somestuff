@@ -38,6 +38,10 @@ class Anchor(Rect):
     name: str
 
 
+class Marker(Rect):
+    name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
+
+
 class Zone(_Model):
     name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
     x0: int
@@ -72,11 +76,16 @@ class Thresholds(_Model):
     edges_closed: float
     p_closed_min: float
     p_not_closed_max: float
+    marker_margin: Annotated[int, Field(ge=1)] = 4
+    marker_contrast_open: float = 15.0
+    marker_contrast_closed: float = 30.0
 
     @model_validator(mode="after")
     def _ordered(self) -> Self:
         if self.edges_closed <= self.edges_open:
             raise ValueError("edges_closed must be greater than edges_open")
+        if self.marker_contrast_closed <= self.marker_contrast_open:
+            raise ValueError("marker_contrast_closed must be greater than marker_contrast_open")
         if self.p_not_closed_max >= self.p_closed_min:
             raise ValueError("p_not_closed_max must be smaller than p_closed_min")
         return self
@@ -92,6 +101,7 @@ class DetectorConfig(_Model):
     bar_rows: list[int] = []
     top_edge_row: int | None = None
     segments: Annotated[int, Field(ge=1)] = 4
+    markers: list[Marker] = []
     thresholds: Thresholds
 
     @model_validator(mode="after")
@@ -104,6 +114,12 @@ class DetectorConfig(_Model):
                 raise ValueError(f"zone {zone.name} lies outside the roi")
         if not self.bar_rows and self.top_edge_row is None:
             raise ValueError("configure at least one of bar_rows and top_edge_row")
+        marker_names = [m.name for m in self.markers]
+        if len(set(marker_names)) != len(marker_names):
+            raise ValueError("marker names must be unique")
+        for marker in self.markers:
+            if not any(z.x0 <= (marker.x0 + marker.x1) // 2 < z.x1 for z in self.zones):
+                raise ValueError(f"marker {marker.name} lies in no zone")
         return self
 
 

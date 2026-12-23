@@ -32,6 +32,12 @@ data:
       bar_rows: [877, 902, 926]
       top_edge_row: 849
       segments: 4
+      # Retroreflective foil on the leaf, evaluated on night frames only.
+      markers:
+        - {name: l1, x0: 484, y0: 874, x1: 502, y1: 881}
+        - {name: l3, x0: 484, y0: 898, x1: 506, y1: 905}
+        - {name: r1, x0: 570, y0: 874, x1: 592, y1: 881}
+        - {name: r2, x0: 570, y0: 897, x1: 592, y1: 904}
       thresholds:
         night_saturation: 12.0
         brightness_min: 6.0
@@ -48,6 +54,9 @@ data:
         edges_closed: 0.93
         p_closed_min: 0.5
         p_not_closed_max: 0.3
+        marker_margin: 4
+        marker_contrast_open: 10.0
+        marker_contrast_closed: 22.0
 
     source:
       type: url
